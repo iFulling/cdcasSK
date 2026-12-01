@@ -95,8 +95,9 @@ export function renderToolbar() {
     const isQuestionPage = EXAM_PATHS.includes(pathname) && shell !== SHELL.VUE;
     // 新壳的刷课流程跑在「学习成绩」页，靠接口逐个节点补刷
     const isStudyRecordPage = pathname === "/student/course-study-record";
-    // 旧壳在非登录页提供「选择课程」与「开始刷课 / 停止刷课」控制
-    const isLegacyBrushAvailable = shell === SHELL.LEGACY && !href.includes("/login");
+    const isWorkOrExamPage = isQuestionPage || /\/(?:work|exam)(?:\/|$)/i.test(pathname);
+    // 旧壳在非登录页、非作业/考试页提供「选择课程」与「开始刷课 / 停止刷课」控制
+    const isLegacyBrushAvailable = shell === SHELL.LEGACY && !href.includes("/login") && !isWorkOrExamPage;
     return `
 <button type="button" class="sk-log-btn sk-log-clear">清空日志</button>
 ${isLegacyBrushAvailable ? '<button type="button" class="sk-log-btn sk-btn-secondary sk-course-select" aria-haspopup="dialog" aria-expanded="false">选择课程<span class="sk-course-badge" hidden>0</span></button><button type="button" class="sk-log-btn sk-btn-primary sk-legacy-brush-toggle">开始刷课</button>' : ''}
