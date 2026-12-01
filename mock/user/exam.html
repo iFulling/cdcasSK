@@ -82,7 +82,7 @@
 
 <aside id="mock-panel">
     <h1>本地考试测试页</h1>
-    <p>10 道题覆盖 单选 / 多选 / 判断 / 未知题型，答案由 <code>mock/server.mjs</code> 按题号返回。</p>
+    <p>13 道题覆盖 单选 / 多选 / 判断 / 简答 / 填空（单空、多空） / 未知题型，答案由 <code>mock/server.mjs</code> 按题号返回。</p>
     <p>跑完点「校验答案」对比期望值。第 5、7 题是<strong>选项正文含大写字母的回归用例</strong>，全部应为「通过」。</p>
     <p><strong>换成真实 AI 接口时，「校验答案」的结论没有意义</strong> —— 期望值是照
        <code>mock/server.mjs</code> 里写死的返回标的，题目本身是校规类内容、没有客观答案，
@@ -116,6 +116,9 @@
                 <li><a data-id="9008" data-index="7" href="javascript:;" class="topic-head" id="topic-head-7" onclick="pageJump2(7)">8</a></li>
                 <li><a data-id="9009" data-index="8" href="javascript:;" class="topic-head" id="topic-head-8" onclick="pageJump2(8)">9</a></li>
                 <li><a data-id="9010" data-index="9" href="javascript:;" class="topic-head" id="topic-head-9" onclick="pageJump2(9)">10</a></li>
+                <li><a data-id="9011" data-index="10" href="javascript:;" class="topic-head" id="topic-head-10" onclick="pageJump2(10)">11</a></li>
+                <li><a data-id="9012" data-index="11" href="javascript:;" class="topic-head" id="topic-head-11" onclick="pageJump2(11)">12</a></li>
+                <li><a data-id="9013" data-index="12" href="javascript:;" class="topic-head" id="topic-head-12" onclick="pageJump2(12)">13</a></li>
             </ul>
         </div>
     </div>
@@ -351,8 +354,8 @@
         </form>
     </div>
 
-    <!-- data-type 不在 SUPPORTED_TYPES(1/2/3) 里，脚本应直接「未知题型，跳过」，连请求都不该发 -->
-    <div id="topic-tab-9" class="topic-item" style="display:none" data-expect="" data-note="data-type=4，走未知题型分支；server.mjs 的终端里不应出现第 10 题的请求日志">
+    <!-- 简答题（data-type=4）：应剥离 think 与“参考答案：”并填入 textarea -->
+    <div id="topic-tab-9" class="topic-item" style="display:none" data-expect="校园安全涵盖消防安全、宿舍用电规范、人身与财产防护以及网络防诈骗，需从日常预防做起。" data-note="简答题（data-type=4），验证剥离 think/前缀并填入 textarea">
         <form method="post" action="javascript:;" onsubmit="return false">
             <div class="courseexamcon-main" data-type="4">
                 <div class="head">
@@ -360,8 +363,66 @@
                     <div class="type">简答</div>
                     <div class="total">（<span>10</span>分） </div>
                 </div>
-                <div class="name" style="padding: 10px;word-wrap:break-word;">请结合自身经历，简述你对校园安全的理解。（不少于 100 字）</div>
+                <div class="name" style="padding: 10px;word-wrap:break-word;">请结合自身经历，简述你对校园安全的理解。</div>
                 <div class="textarea"><textarea name="answer" placeholder="请作答"></textarea></div>
+            </div>
+            <div class="courseexamcon-submit">
+                <input class="next_exam" type="button" value="继续下一题">
+                <input class="complete" type="button" value="保存修改" style="display:none">
+            </div>
+        </form>
+    </div>
+
+    <!-- 单空填空题（data-type=5）：应去掉“答案：”前缀并填入 answer_1 -->
+    <div id="topic-tab-10" class="topic-item" style="display:none" data-expect="ext4" data-note="单空填空题（data-type=5），验证单空提取与填充">
+        <form method="post" action="javascript:;" onsubmit="return false">
+            <div class="courseexamcon-main" data-type="5">
+                <div class="head">
+                    <div class="num"><span>11</span>.</div>
+                    <div class="type">填空</div>
+                    <div class="total">（<span>2</span>分） </div>
+                </div>
+                <div class="name" style="padding: 10px;word-wrap:break-word;">
+                    Linux 操作系统支持很多现代的流行文件系统，其中<input class="exam-input" type="text" name="answer_1" value="" style="width:80px;"/>文件系统使用最普遍。
+                </div>
+            </div>
+            <div class="courseexamcon-submit">
+                <input class="next_exam" type="button" value="继续下一题">
+                <input class="complete" type="button" value="保存修改" style="display:none">
+            </div>
+        </form>
+    </div>
+
+    <!-- 多空填空题（data-type=5）：应按 answer_1..3 依次填充 -->
+    <div id="topic-tab-11" class="topic-item" style="display:none" data-expect="days|seconds|microseconds" data-note="多空填空题（data-type=5），验证去编号逐行解析并按顺序填入 3 个空">
+        <form method="post" action="javascript:;" onsubmit="return false">
+            <div class="courseexamcon-main" data-type="5">
+                <div class="head">
+                    <div class="num"><span>12</span>.</div>
+                    <div class="type">填空</div>
+                    <div class="total">（<span>3</span>分） </div>
+                </div>
+                <div class="name" style="padding: 10px;word-wrap:break-word;">
+                    timedelta对象td的属性<input class="exam-input" type="text" name="answer_1" value="" style="width:64px;"/>获取天数，<input class="exam-input" type="text" name="answer_2" value="" style="width:80px;"/>获取秒数，<input class="exam-input" type="text" name="answer_3" value="" style="width:100px;"/>获取毫秒数。
+                </div>
+            </div>
+            <div class="courseexamcon-submit">
+                <input class="next_exam" type="button" value="继续下一题">
+                <input class="complete" type="button" value="保存修改" style="display:none">
+            </div>
+        </form>
+    </div>
+
+    <!-- 未知题型（data-type=9 且无已知输入框）：脚本应直接跳过，不发请求 -->
+    <div id="topic-tab-12" class="topic-item" style="display:none" data-expect="" data-note="未知题型（data-type=9），应跳过；server.mjs 不应收到第 13 题请求">
+        <form method="post" action="javascript:;" onsubmit="return false">
+            <div class="courseexamcon-main" data-type="9">
+                <div class="head">
+                    <div class="num"><span>13</span>.</div>
+                    <div class="type">文件题</div>
+                    <div class="total">（<span>5</span>分） </div>
+                </div>
+                <div class="name" style="padding: 10px;word-wrap:break-word;">请上传实验报告压缩包。</div>
             </div>
             <div class="courseexamcon-submit">
                 <input class="next_exam" type="button" value="继续下一题">
@@ -469,10 +530,22 @@
     applyBranch();
 
     function picked(tab) {
-        return [].slice.call(tab.querySelectorAll('input.exam-inp'))
-            .filter(function (input) { return input.checked; })
-            .map(function (input) { return input.value; })
-            .join('');
+        var choices = [].slice.call(tab.querySelectorAll('input.exam-inp'));
+        if (choices.length) {
+            return choices
+                .filter(function (input) { return input.checked; })
+                .map(function (input) { return input.value; })
+                .join('');
+        }
+        var blanks = [].slice.call(tab.querySelectorAll('input.exam-input'));
+        if (blanks.length) {
+            return blanks.map(function (input) { return input.value.trim(); }).filter(Boolean).join('|');
+        }
+        var textarea = tab.querySelector('textarea[name="answer"]');
+        if (textarea) {
+            return textarea.value.trim();
+        }
+        return '';
     }
 
     function escape(text) {
@@ -512,6 +585,7 @@
 
     document.getElementById('mock-reset').addEventListener('click', function () {
         document.querySelectorAll('input.exam-inp').forEach(function (input) { input.checked = false; });
+        document.querySelectorAll('input.exam-input, textarea[name="answer"]').forEach(function (el) { el.value = ''; });
         heads.forEach(function (el) { el.classList.remove('ok'); });
         document.getElementById('mock-result').innerHTML = '';
         jump(0);
