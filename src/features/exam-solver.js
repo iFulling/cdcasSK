@@ -91,6 +91,12 @@ export function extractChoiceAnswer(rawAnswer) {
     return [...new Set(letters)].join("");
 }
 
+/** 平台后端（PHP empty 判空）会把纯 "0" 当成空答案拒收，统一转为带引号的 "\"0\"" */
+function normalizeZeroAnswer(text) {
+    const trimmed = String(text ?? "").trim();
+    return trimmed === "0" ? '"0"' : trimmed;
+}
+
 /**
  * 从模型回复中提取填空题各空答案。
  * 支持单空纯文本、多空逐行文本、JSON 字符串数组以及常见分隔符（| / ； / 、）。
@@ -104,7 +110,9 @@ export function extractBlankAnswers(rawAnswer, expectedCount = 1) {
         try {
             const parsed = JSON.parse(cleaned);
             if (Array.isArray(parsed) && parsed.length > 0) {
-                return parsed.map(item => String(item ?? "").trim()).filter(Boolean);
+                return parsed
+                    .map(item => normalizeZeroAnswer(item))
+                    .filter(Boolean);
             }
         } catch { }
     }
@@ -112,7 +120,8 @@ export function extractBlankAnswers(rawAnswer, expectedCount = 1) {
     const lines = cleaned
         .split(/\r?\n/)
         .map(cleanSingleBlank)
-        .filter(Boolean);
+        .filter(Boolean)
+        .map(normalizeZeroAnswer);
 
     if (expectedCount <= 1) {
         return lines.length > 0 ? [lines[0]] : [];
@@ -125,7 +134,11 @@ export function extractBlankAnswers(rawAnswer, expectedCount = 1) {
     // 单行或多空粘在同一行时，按常见分隔符切分
     if (lines.length === 1) {
         for (const sep of [/\s*[|｜]\s*/, /\s*[;；]\s*/, /\s*、\s*/, /\s*[,，]\s*/]) {
-            const parts = lines[0].split(sep).map(cleanSingleBlank).filter(Boolean);
+            const parts = lines[0]
+                .split(sep)
+                .map(cleanSingleBlank)
+                .filter(Boolean)
+                .map(normalizeZeroAnswer);
             if (parts.length === expectedCount) {
                 return parts;
             }
@@ -140,7 +153,7 @@ export function extractShortAnswer(rawAnswer) {
     let text = unwrapCodeFence(stripThinkTags(rawAnswer));
     if (!text) return "";
     text = text.replace(/^(?:参考答案|解答|答案|答)\s*[:：]\s*/i, "");
-    return text.trim();
+    return normalizeZeroAnswer(text);
 }
 
 /** 平台把选项号单独放在这个元素里，例如 <span class="num">A</span> */
@@ -272,10 +285,39 @@ function buildShortAnswerQuestionText(questionEl) {
         .trim();
 }
 
+/**
+ * 提取当前考试/作业页面的学科上下文（课程名 + 试卷/作业标题）。
+ * 考试与作业页顶部面包屑 `.curPlace .center` 形如「首页 > Python程序设计 > 考试测验」，
+ * 试卷/作业标题位于 `.courseexam-list .item .title`，注入给 AI 用于消除跨语言/跨学科歧义。
+ */
+export function extractExamContext(root = document) {
+    const breadcrumb = root.querySelector(".curPlace .center, .curPlace")?.textContent || "";
+    const ignored = new Set(["首页", "个人中心", "考试测验", "课堂作业", "在线考试", "在线作业"]);
+    const parts = breadcrumb
+        .split(/>|＞/)
+        .map(s => s.trim())
+        .filter(s => s && !ignored.has(s));
+    const courseName = parts[0] || "";
+
+    const rawTitle = root.querySelector(".courseexam-list .item .title, .courseexam .title")?.textContent || "";
+    const paperTitle = rawTitle.replace(/\s+/g, " ").trim();
+
+    let prompt = "";
+    if (courseName && paperTitle) {
+        prompt = `当前所属课程：《${courseName}》（${paperTitle}）。请严格结合该课程所属学科、编程语言与知识体系作答。`;
+    } else if (courseName) {
+        prompt = `当前所属课程：《${courseName}》。请严格结合该课程所属学科、编程语言与知识体系作答。`;
+    } else if (paperTitle) {
+        prompt = `当前试卷信息：${paperTitle}。请结合对应学科知识体系作答。`;
+    }
+    return { courseName, paperTitle, prompt };
+}
+
 export class ExamSolver {
     constructor(ui) {
         this.ui = ui;
         this.running = false;
+        this._contextPrompt = "";
     }
     async start() {
         if (this.running) return;
@@ -291,8 +333,17 @@ export class ExamSolver {
         this.client = client;
         this.running = true;
         const { provider, model } = client.resolve();
+        const context = extractExamContext();
+        this._contextPrompt = context.prompt;
         this.ui.updateStatus("开始搜题...");
         Logger.info(`开始搜题，使用 ${provider.label} · ${model}`);
+        if (context.courseName || context.paperTitle) {
+            const label = [
+                context.courseName ? `课程《${context.courseName}》` : "",
+                context.paperTitle || ""
+            ].filter(Boolean).join(" · ");
+            Logger.info(`已识别答题上下文：${label}`);
+        }
         await this._solveLoop();
     }
     stop() {
@@ -434,12 +485,15 @@ export class ExamSolver {
      * 具体走哪家接口由 AiClient 决定，这里不关心。
      */
     async _getAnswer(question, systemPrompt = CHOICE_SYSTEM_PROMPT) {
+        const finalSystemPrompt = this._contextPrompt
+            ? `${systemPrompt}\n${this._contextPrompt}`
+            : systemPrompt;
         const maxRetry = ConfigManager.aiRetry;
         let lastError;
         for (let attempt = 0; attempt <= maxRetry; attempt++) {
             if (!this.running) break;
             try {
-                return await this.client.ask(question, systemPrompt);
+                return await this.client.ask(question, finalSystemPrompt);
             } catch (e) {
                 lastError = e;
                 if (attempt < maxRetry && e?.retryable === true) {
