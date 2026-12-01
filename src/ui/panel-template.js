@@ -91,11 +91,15 @@ function renderAiConfig() {
 export function renderToolbar() {
     const href = window.location.href;
     const pathname = window.location.pathname;
-    const isQuestionPage = EXAM_PATHS.includes(pathname) && detectShell() !== SHELL.VUE;
+    const shell = detectShell();
+    const isQuestionPage = EXAM_PATHS.includes(pathname) && shell !== SHELL.VUE;
     // 新壳的刷课流程跑在「学习成绩」页，靠接口逐个节点补刷
     const isStudyRecordPage = pathname === "/student/course-study-record";
+    // 旧壳在非登录页提供「选择课程」与「开始刷课 / 停止刷课」控制
+    const isLegacyBrushAvailable = shell === SHELL.LEGACY && !href.includes("/login");
     return `
 <button type="button" class="sk-log-btn sk-log-clear">清空日志</button>
+${isLegacyBrushAvailable ? '<button type="button" class="sk-log-btn sk-btn-secondary sk-course-select" aria-haspopup="dialog" aria-expanded="false">选择课程<span class="sk-course-badge" hidden>0</span></button><button type="button" class="sk-log-btn sk-btn-primary sk-legacy-brush-toggle">开始刷课</button>' : ''}
 ${href.includes("/login") ? '<button type="button" class="sk-log-btn sk-btn-secondary sk-recaptcha">重新识别验证码</button>' : ''}
 ${isQuestionPage ? '<button type="button" class="sk-log-btn sk-btn-primary sk-exam-start">开始搜题</button><button type="button" class="sk-log-btn sk-btn-danger sk-exam-stop">停止搜题</button>' : ''}
 ${isStudyRecordPage ? '<button type="button" class="sk-log-btn sk-btn-primary sk-brush-start">开始刷课</button><button type="button" class="sk-log-btn sk-btn-danger sk-brush-stop" disabled>停止刷课</button>' : ''}
@@ -210,17 +214,24 @@ export function renderPanel() {
                     <span class="sk-slider" aria-hidden="true"></span>
                 </label>
             </div>
+            <div class="sk-setting-row">
+                <label for="cfg-auto-relogin">掉线自动登录（每 5 分钟检测，仅旧壳）</label>
+                <label class="sk-switch">
+                    <input type="checkbox" id="cfg-auto-relogin" ${ConfigManager.autoRelogin ? "checked" : ""}>
+                    <span class="sk-slider" aria-hidden="true"></span>
+                </label>
+            </div>
         </div>
         <div class="sk-config-reveal">
-            <div class="sk-note" id="cfg-auto-fill-tip" style="display:${ConfigManager.autoFillAccount ? 'block' : 'none'};">
-                所有已启用平台将共用这一组账号和密码，请确认各站点凭据一致。
+            <div class="sk-note" id="cfg-auto-fill-tip" style="display:${(ConfigManager.autoFillAccount || ConfigManager.autoRelogin) ? 'block' : 'none'};">
+                自动填写与掉线自动登录共用这一组账号和密码；掉线自动重登会保留已选课程并自动续刷。
             </div>
             <div class="sk-config-grid">
-                <div class="sk-config-item" id="cfg-auto-fill-fields" style="display:${ConfigManager.autoFillAccount ? 'block' : 'none'};">
+                <div class="sk-config-item" id="cfg-auto-fill-fields" style="display:${(ConfigManager.autoFillAccount || ConfigManager.autoRelogin) ? 'block' : 'none'};">
                     <label for="cfg-login-account">账号</label>
                     <input type="text" id="cfg-login-account" value="${esc(ConfigManager.loginAccount)}" placeholder="请输入账号" autocomplete="username">
                 </div>
-                <div class="sk-config-item" id="cfg-auto-fill-fields-pwd" style="display:${ConfigManager.autoFillAccount ? 'block' : 'none'};">
+                <div class="sk-config-item" id="cfg-auto-fill-fields-pwd" style="display:${(ConfigManager.autoFillAccount || ConfigManager.autoRelogin) ? 'block' : 'none'};">
                     <label for="cfg-login-password">密码</label>
                     <input type="password" id="cfg-login-password" value="${esc(ConfigManager.loginPassword)}" placeholder="请输入密码" autocomplete="current-password">
                 </div>

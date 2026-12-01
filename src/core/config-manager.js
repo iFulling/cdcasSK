@@ -159,6 +159,12 @@ export class ConfigManager {
     static set autoFillAccount(value) {
         this.set("刷课配置.auto_fill_account", value);
     }
+    static get autoRelogin() {
+        return this.get("刷课配置.auto_relogin", false);
+    }
+    static set autoRelogin(value) {
+        this.set("刷课配置.auto_relogin", value);
+    }
     static get loginAccount() {
         return this.get("刷课配置.login_account", "");
     }

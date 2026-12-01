@@ -1,0 +1,963 @@
+import { CONFIG, SELECTORS } from "../config.js";
+import { Logger } from "../core/logger.js";
+import { Utils } from "../core/utils.js";
+import { ConfigManager } from "../core/config-manager.js";
+import { SHELL, detectShell } from "../core/shell.js";
+import { LegacyState } from "./legacy-state.js";
+import { BackgroundKeeper, createWorkerInterval } from "./background-keeper.js";
+
+/**
+ * 旧壳（英华）新刷课流程引擎：
+ * 1. 登录后自动跳转个人中心 `/user/index`，自动翻页采集所有进度 < 100% 的课程；
+ * 2. 完全由工具栏「开始刷课 / 停止刷课」控制，不再进视频页就盲播；
+ * 3. 按需分页请求 `/user/study_record.json`（保留每门课页码游标，命中即停，不一次拉全页）；
+ * 4. 多开协调与防超时：同浏览器多标签通过节点租约错开章节，配合后台保活 + 45s 提前完结探测
+ *    + 按剩余时长动态硬上限 + 播完 5s 落库确认，防止 5 分钟视频拖成 10 分钟；
+ * 5. 刷完当前课程自动切换勾选队列中的下一门课程，直至全部完成。
+ */
+
+const LEASE_RENEW_MS = 15 * 1000;
+const PROGRESS_PROBE_MS = 45 * 1000;
+const LEASE_WAIT_RETRY_MS = 30 * 1000;
+const PAGE_FETCH_DELAY_MS = 450;
+const ENDED_SETTLE_SEC = 5;
+const MAX_NODE_RETRY = 1;
+
+class OfflineError extends Error {
+    constructor(message = "接口提示登录已失效") {
+        super(message);
+        this.name = "OfflineError";
+    }
+}
+
+function stripHtml(html) {
+    return String(html || "").replace(/<[^>]+>/g, "").trim();
+}
+
+/** 将 "00:27:20" 或 "27:20" 解析为秒数 */
+function parseDurationToSeconds(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return 0;
+    const parts = raw.split(":").map(n => parseInt(n, 10));
+    if (parts.some(n => Number.isNaN(n))) return 0;
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 1) return parts[0];
+    return 0;
+}
+
+function isItemLearned(item) {
+    const text = stripHtml(item?.state);
+    return text.includes("已学") || text.includes("已完成");
+}
+
+function isItemLocked(item) {
+    const text = stripHtml(item?.state);
+    return String(item?.lock) === "1"
+        || Number(item?.error) === 1
+        || /未开放|尚未开放|锁定|未开启/.test(text);
+}
+
+function isItemNonVideo(item) {
+    return item?.tabVideo !== undefined && String(item.tabVideo) === "0";
+}
+
+function isLoggedInDom() {
+    if (window.location.href.includes("/login")) return false;
+    if (document.querySelector(".topbar .user")
+        || document.querySelector(".user-head")
+        || document.querySelector('a[href*="/user/logout"]')) {
+        return true;
+    }
+    return window.location.pathname.startsWith("/user/");
+}
+
+export class LegacyBrush {
+    constructor(ui, videoPlayer, captchaHandler, onlineGuard) {
+        this.ui = ui;
+        this.videoPlayer = videoPlayer;
+        this.captchaHandler = captchaHandler;
+        this.onlineGuard = onlineGuard;
+        this.keeper = new BackgroundKeeper();
+
+        this._stopPlayLoop = null;
+        this._stopLeaseLoop = null;
+        this._stopProbeLoop = null;
+        this._waitTimer = null;
+        this._advancing = false;
+        this._endedHandling = false;
+        this._nonVideoSkipping = false;
+        this._nodeStartedAt = 0;
+        this._nodeTotalSec = 0;
+        this._nodeViewedSec = 0;
+        this._nodePage = 1;
+        this._nodeCourseId = "";
+        this._nodeId = "";
+
+        this._bindEvents();
+    }
+
+    _bindEvents() {
+        document.addEventListener("sk:legacy_brush_toggle", () => {
+            if (LegacyState.isRunning()) {
+                this.stop("用户手动停止刷课");
+            } else {
+                this.start();
+            }
+        });
+        document.addEventListener("sk:video_ended", () => {
+            if (detectShell() !== SHELL.LEGACY) return;
+            if (!LegacyState.isRunning()) return;
+            this._onVideoEnded();
+        });
+        window.addEventListener("pagehide", () => {
+            if (detectShell() === SHELL.LEGACY) {
+                LegacyState.releaseTabLeases();
+                this.keeper.stop();
+            }
+        });
+    }
+
+    /** 页面初始化后由 App 调用，处理登录回流、个人中心自动翻页采课、视频页续刷 */
+    async handlePageEnter() {
+        if (detectShell() !== SHELL.LEGACY) return;
+
+        const pathname = window.location.pathname;
+        if (pathname.includes("/login")) return;
+
+        // 1. 掉线自动重登成功后回到站点：保留已选课程并自动恢复刷课
+        if (LegacyState.isReloginPending() && isLoggedInDom()) {
+            LegacyState.setReloginPending(false);
+            LegacyState.releaseReloginLock();
+            Logger.info("掉线自动重登成功，保留已选课程列表");
+            this.ui.syncLegacyControls();
+
+            if (LegacyState.isRunning() && LegacyState.getSelectedCourseIds().length > 0) {
+                Logger.info("正在恢复掉线前的刷课任务...");
+                if (pathname.includes("/node")) {
+                    await this._startNodeSession();
+                } else {
+                    await this._advanceToNextNode();
+                }
+                return;
+            }
+        }
+
+        // 2. 人工登录后自动跳去个人中心 /user/index 采集未完成课程
+        if (LegacyState.isNeedGotoIndex() && isLoggedInDom()) {
+            if (pathname !== "/user/index") {
+                Logger.info("检测到登录完成，正在前往个人中心获取未完成课程...");
+                this.ui.updateStatus("前往个人中心采集课程...");
+                window.location.href = "/user/index?kind=run";
+                return;
+            }
+            await this._handleUserIndexPage(true);
+            return;
+        }
+
+        // 3. 个人中心页：继续自动翻页采集，或增量同步当前页未完成课程
+        if (pathname === "/user/index") {
+            await this._handleUserIndexPage(false);
+            this.ui.syncLegacyControls();
+            return;
+        }
+
+        // 4. 错误页（如章节未开放/锁定）：运行态直接拉黑当前节点并切下一节
+        if (document.getElementById("error-main") || document.querySelector(".errormain")) {
+            await this._handleErrorPage();
+            return;
+        }
+
+        // 5. 视频章节页：仅当处于刷课运行态时自动播放
+        if (pathname.includes("/node")) {
+            this.ui.syncLegacyControls();
+            if (LegacyState.isRunning()) {
+                await this._startNodeSession();
+            } else {
+                this.ui.updateStatus("已进入章节页，点击「开始刷课」启动");
+                Logger.info("当前未启动刷课，如需刷课请点击工具栏的「开始刷课」按钮");
+            }
+            return;
+        }
+
+        // 6. 其他旧壳已登录页面（如首页、课程详情、成绩页等）
+        this.ui.syncLegacyControls();
+        if (LegacyState.isRunning()) {
+            Logger.info("检测到刷课处于运行状态，正在寻找下一个未完成章节...");
+            await this._advanceToNextNode();
+        } else {
+            const selectedCount = LegacyState.getSelectedCourseIds().length;
+            const availableCount = LegacyState.getAvailableCourses().length;
+            if (selectedCount > 0) {
+                this.ui.updateStatus(`已选 ${selectedCount} 门课程，点击「开始刷课」`);
+            } else if (availableCount > 0) {
+                this.ui.updateStatus(`已发现 ${availableCount} 门未完成课程，请先选择课程`);
+            } else {
+                this.ui.updateStatus("请前往个人中心获取课程，或进入考试/作业页");
+            }
+        }
+    }
+
+    /** 点击「开始刷课」 */
+    async start() {
+        if (detectShell() !== SHELL.LEGACY) return;
+        const selectedIds = LegacyState.getSelectedCourseIds();
+        if (!selectedIds.length) {
+            Logger.warn("请先点击「选择课程」勾选至少一门未完成课程");
+            this.ui.updateStatus("请先选择要刷的课程");
+            this.ui.openCoursePicker();
+            return;
+        }
+
+        // 若之前勾选的课程全已标完成，重新点击开始刷课时允许重新复核一轮
+        const pendingIds = selectedIds.filter(id => !LegacyState.isCourseCompleted(id));
+        if (!pendingIds.length) {
+            LegacyState.resetCompletedCourses();
+        }
+
+        LegacyState.setRunning(true);
+        this.ui.syncLegacyControls();
+        Logger.info(`开始刷课：共勾选 ${selectedIds.length} 门课程（顺序：${LegacyState.getBrushOrder() === "desc" ? "倒序" : "正序"}）`);
+
+        // 无论当前在个人中心还是某个章节页，都按队列从勾选的第一个未完成课程查询未学章节
+        await this._advanceToNextNode();
+    }
+
+    /** 点击「停止刷课」 */
+    stop(reason = "已停止刷课") {
+        LegacyState.setRunning(false);
+        this._clearRuntimeTimers();
+        LegacyState.releaseTabLeases();
+        this.keeper.stop();
+        this.videoPlayer._stopStuckCheck();
+
+        const video = document.querySelector(SELECTORS.VIDEO);
+        if (video && typeof video.pause === "function" && !video.paused) {
+            try { video.pause(); } catch { }
+        }
+
+        this.ui.syncLegacyControls();
+        this.ui.updateStatus("刷课已停止");
+        Logger.info(reason);
+    }
+
+    _clearRuntimeTimers() {
+        if (this._stopPlayLoop) {
+            this._stopPlayLoop();
+            this._stopPlayLoop = null;
+        }
+        if (this._stopLeaseLoop) {
+            this._stopLeaseLoop();
+            this._stopLeaseLoop = null;
+        }
+        if (this._stopProbeLoop) {
+            this._stopProbeLoop();
+            this._stopProbeLoop = null;
+        }
+        if (this._waitTimer) {
+            clearTimeout(this._waitTimer);
+            this._waitTimer = null;
+        }
+    }
+
+    /* ==================== 个人中心自动翻页采集 ==================== */
+
+    async _handleUserIndexPage(forceFullScan) {
+        const params = new URLSearchParams(window.location.search);
+        const kind = params.get("kind");
+        if (kind && kind !== "run") {
+            return;
+        }
+        const activeTab = document.querySelector(".user-tabs .item a.on");
+        if (activeTab && /已结束|报名中/.test(activeTab.innerText || "")) {
+            return;
+        }
+
+        const accountId = document.querySelector(".user-head .con .name span")?.innerText?.trim() || "";
+        const accountChanged = LegacyState.syncAccountId(accountId);
+        if (accountChanged) {
+            Logger.info(`检测到账号切换（${accountId}），已清空旧课程缓存与已选课程`);
+        }
+
+        const { unfinished, completedIds } = this._parseIndexCoursesDom();
+        const pageInfo = this._parseIndexPageInfo();
+        const currentPage = pageInfo?.current || 1;
+        const totalPages = pageInfo?.total || 1;
+
+        let scan = LegacyState.getIndexScan();
+        const needAutoScan = forceFullScan
+            || !!(scan && scan.active)
+            || (LegacyState.getAvailableCourses().length === 0 && totalPages > 1 && currentPage === 1);
+
+        if (!needAutoScan) {
+            if (totalPages === 1) {
+                LegacyState.saveAvailableCourses(unfinished, accountId);
+            } else {
+                LegacyState.mergeAvailableCourses(unfinished, completedIds, accountId);
+            }
+            const totalUnfinished = LegacyState.getAvailableCourses().length;
+            Logger.info(`个人中心第 ${currentPage}/${totalPages} 页课程已同步，当前共记录 ${totalUnfinished} 门未完成课程`);
+            this.ui.syncLegacyControls();
+            return;
+        }
+
+        if (!scan || !scan.active) {
+            scan = {
+                active: true,
+                accountId,
+                courses: [],
+                visitedPages: [],
+            };
+        }
+
+        // 合并本页未完成课程（去重，按发现顺序保留）
+        const map = new Map(scan.courses.map(c => [String(c.courseId), c]));
+        for (const doneId of completedIds) {
+            map.delete(String(doneId));
+        }
+        for (const item of unfinished) {
+            map.set(String(item.courseId), item);
+        }
+        scan.courses = Array.from(map.values());
+        if (!scan.visitedPages.includes(currentPage)) {
+            scan.visitedPages.push(currentPage);
+        }
+
+        if (currentPage < totalPages && !scan.visitedPages.includes(currentPage + 1)) {
+            LegacyState.setIndexScan(scan);
+            Logger.info(`正在自动翻页采集未完成课程（第 ${currentPage}/${totalPages} 页，已找到 ${scan.courses.length} 门）...`);
+            this.ui.updateStatus(`采集课程中 (${currentPage}/${totalPages} 页)...`);
+            await Utils.pause(0.4);
+            const nextHref = this._resolveNextIndexHref(currentPage + 1);
+            window.location.href = nextHref;
+            return;
+        }
+
+        // 全部页面扫描完毕
+        LegacyState.saveAvailableCourses(scan.courses, accountId);
+        LegacyState.clearIndexScan();
+        LegacyState.setNeedGotoIndex(false);
+        this.ui.syncLegacyControls();
+
+        if (scan.courses.length > 0) {
+            Logger.notice(`课程采集完成（共 ${totalPages} 页），发现 ${scan.courses.length} 门未完成课程，请点击「选择课程」勾选并开始刷课`);
+            this.ui.updateStatus(`已发现 ${scan.courses.length} 门未完成课程，请选择课程`);
+        } else {
+            Logger.info(`课程采集完成（共 ${totalPages} 页），当前没有未完成的课程`);
+            this.ui.updateStatus("所有课程进度均为 100%");
+        }
+    }
+
+    _parseIndexCoursesDom() {
+        const items = document.querySelectorAll(".user-course .item");
+        const unfinished = [];
+        const completedIds = [];
+
+        items.forEach(item => {
+            const nameLink = item.querySelector(".name a");
+            const recordLink = item.querySelector(".status a");
+            const href = nameLink?.getAttribute("href") || recordLink?.getAttribute("href") || "";
+            const match = href.match(/courseId=(\d+)/);
+            if (!match) return;
+
+            const courseId = match[1];
+            const name = (nameLink?.innerText || item.querySelector(".name")?.innerText || `课程 ${courseId}`).trim();
+            const progressText = item.querySelector(".progress .txt")?.innerText?.trim() || "";
+            const progress = parseFloat(progressText);
+
+            if (!Number.isNaN(progress) && progress >= 100) {
+                completedIds.push(courseId);
+            } else {
+                unfinished.push({
+                    courseId,
+                    name,
+                    progress: Number.isNaN(progress) ? 0 : progress,
+                });
+            }
+        });
+        return { unfinished, completedIds };
+    }
+
+    _parseIndexPageInfo() {
+        const totalEl = document.querySelector(".pagebar-bbs .total");
+        if (!totalEl) return null;
+        const match = (totalEl.innerText || "").match(/页次：\s*(\d+)\s*\/\s*(\d+)/)
+            || (totalEl.innerText || "").match(/(\d+)\s*\/\s*(\d+)/);
+        if (!match) return null;
+        return {
+            current: parseInt(match[1], 10),
+            total: parseInt(match[2], 10),
+        };
+    }
+
+    _resolveNextIndexHref(nextPage) {
+        const nextLink = document.querySelector(".pagebar-bbs .list a.next:not(.disabled)");
+        const rawHref = nextLink?.getAttribute("href") || "";
+        if (rawHref && !rawHref.startsWith("javascript")) {
+            return rawHref;
+        }
+        const url = new URL("/user/index", window.location.origin);
+        url.searchParams.set("kind", "run");
+        url.searchParams.set("page", String(nextPage));
+        return url.pathname + url.search;
+    }
+
+    /* ==================== 分页按需查询 /user/study_record.json ==================== */
+
+    async _fetchStudyRecordPage(courseId, page = 1) {
+        const url = new URL("/user/study_record.json", window.location.origin);
+        url.searchParams.set("courseId", String(courseId));
+        if (page > 1) {
+            url.searchParams.set("page", String(page));
+        }
+        url.searchParams.set("_", String(Date.now()));
+
+        const res = await fetch(url.toString(), {
+            method: "GET",
+            credentials: "include",
+            headers: {
+                accept: "application/json, text/javascript, */*; q=0.01",
+                "x-requested-with": "XMLHttpRequest",
+            },
+        });
+        if (res.redirected && res.url.includes("/login")) {
+            throw new OfflineError("请求章节列表被重定向至登录页");
+        }
+        if (!res.ok) {
+            throw new Error(`study_record.json 请求失败，HTTP ${res.status}`);
+        }
+        const text = await res.text();
+        if (!text.trim().startsWith("{")) {
+            if (text.includes("loginForm") || text.includes("/user/login")) {
+                throw new OfflineError("章节列表接口返回登录页，登录已失效");
+            }
+            throw new Error("章节列表返回非 JSON 内容");
+        }
+        const json = JSON.parse(text);
+        if (Number(json.offline) === 1 || (json.status === false && /登录|超时/.test(json.msg || ""))) {
+            throw new OfflineError(json.msg || "登录超时");
+        }
+        if (json.status === false) {
+            throw new Error(json.msg || "获取章节列表失败");
+        }
+
+        const pageInfo = json.pageInfo || {};
+        return {
+            list: Array.isArray(json.list) ? json.list : [],
+            page: Number(pageInfo.page) || page,
+            pageCount: Math.max(1, Number(pageInfo.pageCount) || 1),
+            recordsCount: Number(pageInfo.recordsCount) || 0,
+        };
+    }
+
+    /**
+     * 按需逐页查找指定课程的下一个可刷未完成章节：
+     * - 绝不一次性拉取所有页，命中当前页第一个未学节点立即停止；
+     * - 自动跳过已学、锁定、非视频、黑名单与被同浏览器其他标签认领的节点。
+     */
+    async _findNextNodeInCourse(courseId) {
+        const order = LegacyState.getBrushOrder();
+        const savedPage = LegacyState.getCoursePage(courseId);
+        const visited = new Set();
+        let skippedByLease = false;
+
+        const inspectList = (list, page) => {
+            const ordered = order === "desc" ? [...list].reverse() : list;
+            for (const item of ordered) {
+                if (!item || !item.id || !item.url) continue;
+                if (isItemLearned(item)) continue;
+                if (isItemNonVideo(item)) continue;
+                if (isItemLocked(item)) {
+                    Logger.warn(`跳过锁定/异常章节：${item.name}`);
+                    continue;
+                }
+                if (LegacyState.isBlockedNode(item.id)) continue;
+                if (LegacyState.isLeasedByOtherTab(item.id)) {
+                    skippedByLease = true;
+                    continue;
+                }
+                return { status: "found", node: item, page };
+            }
+            return null;
+        };
+
+        const fetchAndInspect = async (page) => {
+            visited.add(page);
+            const data = await this._fetchStudyRecordPage(courseId, page);
+            const hit = inspectList(data.list, data.page);
+            return { hit, data };
+        };
+
+        // 计算首查页码：倒序且首次查询时，先查第 1 页拿总页数，再直接跳末页
+        let pageCount = 1;
+        let firstPage = savedPage || 1;
+        if (order === "desc" && !savedPage) {
+            const firstRes = await fetchAndInspect(1);
+            pageCount = firstRes.data.pageCount;
+            if (pageCount === 1) {
+                if (firstRes.hit) return firstRes.hit;
+                return { status: skippedByLease ? "all_leased" : "completed" };
+            }
+            firstPage = pageCount;
+            await Utils.pause(PAGE_FETCH_DELAY_MS / 1000);
+        }
+
+        // 主方向扫描
+        let cursor = firstPage;
+        while (cursor >= 1 && (visited.size === 0 || cursor <= pageCount)) {
+            if (!visited.has(cursor)) {
+                const { hit, data } = await fetchAndInspect(cursor);
+                pageCount = data.pageCount;
+                if (hit) {
+                    LegacyState.setCoursePage(courseId, hit.page);
+                    return hit;
+                }
+                if (cursor > pageCount) {
+                    cursor = pageCount;
+                    continue;
+                }
+                const nextCursor = order === "desc" ? cursor - 1 : cursor + 1;
+                if (nextCursor >= 1 && nextCursor <= pageCount && !visited.has(nextCursor)) {
+                    await Utils.pause(PAGE_FETCH_DELAY_MS / 1000);
+                }
+                cursor = nextCursor;
+            } else {
+                cursor = order === "desc" ? cursor - 1 : cursor + 1;
+            }
+        }
+
+        // 回扫兜底：从起始页的另一侧补查一遍未访问页（防止之前有节回退为未学）
+        const remainPages = [];
+        if (order === "desc") {
+            for (let p = pageCount; p >= 1; p--) {
+                if (!visited.has(p)) remainPages.push(p);
+            }
+        } else {
+            for (let p = 1; p <= pageCount; p++) {
+                if (!visited.has(p)) remainPages.push(p);
+            }
+        }
+
+        for (const p of remainPages) {
+            await Utils.pause(PAGE_FETCH_DELAY_MS / 1000);
+            const { hit } = await fetchAndInspect(p);
+            if (hit) {
+                LegacyState.setCoursePage(courseId, hit.page);
+                return hit;
+            }
+        }
+
+        return { status: skippedByLease ? "all_leased" : "completed" };
+    }
+
+    /** 在已勾选课程队列中依次寻找下一个未完成章节并跳转 */
+    async _advanceToNextNode() {
+        if (this._advancing || !LegacyState.isRunning()) return;
+        this._advancing = true;
+        this._clearRuntimeTimers();
+        LegacyState.releaseTabLeases();
+
+        try {
+            const selectedCourses = LegacyState.getSelectedCourses();
+            if (!selectedCourses.length) {
+                this.stop("没有已勾选的课程，刷课结束");
+                return;
+            }
+
+            let hasLeasedCourse = false;
+
+            for (const course of selectedCourses) {
+                if (!LegacyState.isRunning()) return;
+                if (LegacyState.isCourseCompleted(course.courseId)) continue;
+
+                this.ui.updateStatus(`查询章节：${course.name}`);
+                Logger.info(`正在按页查询课程【${course.name}】的未完成章节...`);
+
+                const result = await this._findNextNodeInCourse(course.courseId);
+                if (!LegacyState.isRunning()) return;
+
+                if (result.status === "found") {
+                    const item = result.node;
+                    const claimed = LegacyState.claimNodeLease(item.id, course.courseId);
+                    if (!claimed) {
+                        hasLeasedCourse = true;
+                        continue;
+                    }
+
+                    const totalSec = parseDurationToSeconds(item.videoDuration);
+                    const viewedSec = parseDurationToSeconds(item.viewedDuration);
+                    LegacyState.setCurrentNode({
+                        courseId: String(course.courseId),
+                        courseName: course.name,
+                        nodeId: String(item.id),
+                        name: (item.name || "").trim(),
+                        page: result.page,
+                        totalSec,
+                        viewedSec,
+                        startedAt: Date.now(),
+                    });
+
+                    Logger.info(`命中未完成章节（第 ${result.page} 页）：${(item.name || "").trim()}，准备跳转...`);
+                    this.ui.updateStatus(`跳转：${(item.name || "").trim()}`);
+
+                    const targetUrl = new URL(item.url, window.location.origin);
+                    const currentUrl = new URL(window.location.href);
+                    if (targetUrl.pathname === currentUrl.pathname
+                        && targetUrl.searchParams.get("nodeId") === currentUrl.searchParams.get("nodeId")) {
+                        // 已在目标章节页，直接启动本页播放
+                        this._advancing = false;
+                        await this._startNodeSession();
+                        return;
+                    }
+
+                    await Utils.pause(0.5);
+                    window.location.href = targetUrl.pathname + targetUrl.search;
+                    return;
+                }
+
+                if (result.status === "all_leased") {
+                    hasLeasedCourse = true;
+                    Logger.info(`课程【${course.name}】剩余未学章节正由其他标签刷课，先查看下一门课`);
+                    continue;
+                }
+
+                // 该课程全部完成
+                LegacyState.markCourseCompleted(course.courseId);
+                Logger.notice(`课程【${course.name}】所有可刷视频已完成！`);
+            }
+
+            if (hasLeasedCourse) {
+                Logger.info("勾选课程中剩余未学章节正由同浏览器其他标签学习，30 秒后复查...");
+                this.ui.updateStatus("等待其他标签完成剩余章节 (30s 后复查)...");
+                this._waitTimer = setTimeout(() => {
+                    this._waitTimer = null;
+                    if (LegacyState.isRunning()) {
+                        this._advanceToNextNode();
+                    }
+                }, LEASE_WAIT_RETRY_MS);
+                return;
+            }
+
+            // 全部勾选课程刷完
+            LegacyState.setRunning(false);
+            LegacyState.setCurrentNode(null);
+            this.keeper.stop();
+            this.ui.syncLegacyControls();
+            this.ui.updateStatus("全部勾选课程已刷完！");
+            Logger.notice("所有已勾选课程的视频全部刷课完成！");
+            this.ui.notify("刷课完成", "所有已勾选课程均已学习完成！");
+        } catch (err) {
+            if (err instanceof OfflineError) {
+                await this.onlineGuard.handleOffline(err.message);
+                return;
+            }
+            Logger.error(`查询下一章节失败：${err.message}，10 秒后重试`);
+            this.ui.updateStatus("章节查询异常，10 秒后重试...");
+            this._waitTimer = setTimeout(() => {
+                this._waitTimer = null;
+                if (LegacyState.isRunning()) {
+                    this._advanceToNextNode();
+                }
+            }, 10000);
+        } finally {
+            this._advancing = false;
+        }
+    }
+
+    /* ==================== 视频章节页播放、租约续期、提前探测与动态硬上限 ==================== */
+
+    async _startNodeSession() {
+        if (!LegacyState.isRunning()) return;
+        this._clearRuntimeTimers();
+        this._endedHandling = false;
+        this._nonVideoSkipping = false;
+
+        const urlParams = new URLSearchParams(window.location.search);
+        const nodeId = urlParams.get("nodeId") || document.querySelector("#video-nodeId")?.value?.trim() || "";
+        const savedMeta = LegacyState.getCurrentNode();
+        const courseId = urlParams.get("courseId")
+            || savedMeta?.courseId
+            || LegacyState.getSelectedCourseIds()[0]
+            || "";
+
+        if (!nodeId || !courseId) {
+            Logger.warn("当前章节页缺少 courseId 或 nodeId，重新查询队列...");
+            await this._advanceToNextNode();
+            return;
+        }
+
+        // 同浏览器多标签防撞节：若当前节已被其他活跃标签认领，直接切换下一节
+        if (LegacyState.isLeasedByOtherTab(nodeId)) {
+            Logger.warn(`当前章节（${nodeId}）正由其他标签学习，自动切换至其他未完成章节`);
+            await this._advanceToNextNode();
+            return;
+        }
+        LegacyState.claimNodeLease(nodeId, courseId);
+
+        this._nodeId = String(nodeId);
+        this._nodeCourseId = String(courseId);
+        this._nodePage = (savedMeta && savedMeta.nodeId === this._nodeId && savedMeta.page)
+            ? savedMeta.page
+            : (LegacyState.getCoursePage(courseId) || 1);
+        this._nodeTotalSec = (savedMeta && savedMeta.nodeId === this._nodeId) ? (Number(savedMeta.totalSec) || 0) : 0;
+        this._nodeViewedSec = (savedMeta && savedMeta.nodeId === this._nodeId) ? (Number(savedMeta.viewedSec) || 0) : 0;
+        this._nodeStartedAt = Date.now();
+
+        const title = (savedMeta && savedMeta.nodeId === this._nodeId && savedMeta.name)
+            || document.querySelector("h1")?.innerText?.trim()
+            || `章节 ${nodeId}`;
+        Logger.info(`开始刷课：${title}（第 ${this._nodePage} 页，时长 ${this._nodeTotalSec ? Math.ceil(this._nodeTotalSec / 60) + " 分钟" : "检测中"}）`);
+        this.ui.updateStatus(`刷课中：${title}`);
+
+        // 开启后台防降频保活
+        this.keeper.start();
+
+        // 1. 每 15 秒续约当前节点租约（Worker 定时器）
+        this._stopLeaseLoop = createWorkerInterval(() => {
+            if (!LegacyState.isRunning()) return;
+            LegacyState.renewNodeLease(this._nodeId, this._nodeCourseId);
+        }, LEASE_RENEW_MS);
+
+        // 2. 每 45 秒只查本节所在单页，已达标（已学）立即提前切下一节
+        this._stopProbeLoop = createWorkerInterval(() => {
+            this._probeCurrentNodeProgress();
+        }, PROGRESS_PROBE_MS);
+
+        // 3. 每秒检查验证码弹窗、锁定弹窗、视频暂停拉起与单节动态硬超时
+        await Utils.pause(2);
+        if (!LegacyState.isRunning()) return;
+
+        this._stopPlayLoop = createWorkerInterval(() => {
+            this._tickVideoPlayLoop();
+        }, CONFIG.THRESHOLDS.CAPTCHA_CHECK_INTERVAL);
+    }
+
+    async _tickVideoPlayLoop() {
+        if (!LegacyState.isRunning() || this._endedHandling || this._advancing) return;
+        if (this.captchaHandler.isRecognizing) return;
+
+        // 检查单节动态硬上限，防止 5 分钟视频因多开卡顿刷成 10+ 分钟
+        if (this._isHardCapReached()) {
+            await this._handleHardCapTimeout();
+            return;
+        }
+
+        const layer = document.querySelector(SELECTORS.CAPTCHA_LAYER);
+        const isRealCaptcha = layer && layer.querySelector("img") && layer.querySelector("input");
+        if (isRealCaptcha && layer.offsetParent !== null) {
+            await this.captchaHandler.checkAndSolve();
+            return;
+        }
+
+        if (layer && !isRealCaptcha && layer.offsetParent !== null) {
+            const content = layer.innerText || "";
+            const confirmBtn = layer.parentNode?.querySelector(".layui-layer-btn0");
+            if (/未开放|尚未开放|锁定|请先学习|未开启/.test(content)) {
+                Logger.warn(`检测到章节锁定弹窗：${content}，跳过该章节`);
+                if (confirmBtn) confirmBtn.click();
+                LegacyState.addBlockedNode(this._nodeId);
+                await Utils.pause(1);
+                await this._advanceToNextNode();
+                return;
+            }
+            if (/登录超时|请重新登录|异地登录|已下线/.test(content)) {
+                if (confirmBtn) confirmBtn.click();
+                await this.onlineGuard.handleOffline(`弹窗提示：${content}`);
+                return;
+            }
+            if (confirmBtn) {
+                Logger.info("拦截到系统提示弹窗，自动确认关闭");
+                confirmBtn.click();
+            }
+            return;
+        }
+
+        const video = document.querySelector(SELECTORS.VIDEO);
+        if (video) {
+            if (!this._nodeTotalSec && Number.isFinite(video.duration) && video.duration > 0) {
+                this._nodeTotalSec = Math.ceil(video.duration);
+            }
+            if (video.paused && !video.ended) {
+                await this.videoPlayer.start();
+            } else if (this.ui.panel && this.ui.panel.textContent.includes("验证码")) {
+                this.ui.updateStatus("视频播放中...");
+            }
+            return;
+        }
+
+        // 无视频元素：检测是否为作业/考试/非视频页并跳过
+        const isNonVideo = !document.querySelector(".detmain-tabs .ico1") && (
+            Array.from(document.querySelectorAll("button span, .detmain-tabs .item span")).some(el =>
+                /考试|作业|练习|测验|资料/.test(el.innerText || "")
+            ) || !!document.querySelector(".ico3, .ico4")
+        );
+        if (isNonVideo && !this._nonVideoSkipping) {
+            this._nonVideoSkipping = true;
+            Logger.warn("当前页面为非视频章节，自动跳过...");
+            LegacyState.addBlockedNode(this._nodeId);
+            await Utils.pause(2);
+            await this._advanceToNextNode();
+        }
+    }
+
+    /** 计算单节动态硬超时（秒）：剩余时长 * 1.35 + 120s 缓冲，至少 240s，且不超全局超时上限 */
+    _getHardCapSeconds() {
+        const globalMin = ConfigManager.timeoutMinutes;
+        const globalCap = globalMin > 0 ? globalMin * 60 : 0;
+
+        if (this._nodeTotalSec > 0) {
+            const remain = Math.max(0, this._nodeTotalSec - this._nodeViewedSec);
+            const dynamicCap = Math.max(240, Math.ceil(remain * 1.35 + 120));
+            return globalCap > 0 ? Math.min(dynamicCap, globalCap) : dynamicCap;
+        }
+        return globalCap > 0 ? globalCap : 40 * 60;
+    }
+
+    _isHardCapReached() {
+        if (!this._nodeStartedAt) return false;
+        const elapsedSec = (Date.now() - this._nodeStartedAt) / 1000;
+        return elapsedSec >= this._getHardCapSeconds();
+    }
+
+    /** 定时只查本节所在单页，确认服务端是否已标「已学」，达标立刻提前切走 */
+    async _probeCurrentNodeProgress() {
+        if (!LegacyState.isRunning() || this._endedHandling || this._advancing) return;
+        try {
+            const item = await this._querySingleNodeState(this._nodeCourseId, this._nodeId, this._nodePage);
+            if (!item || !LegacyState.isRunning()) return;
+
+            const total = parseDurationToSeconds(item.videoDuration);
+            const viewed = parseDurationToSeconds(item.viewedDuration);
+            if (total > 0) this._nodeTotalSec = total;
+            if (viewed > this._nodeViewedSec) this._nodeViewedSec = viewed;
+
+            if (isItemLearned(item)) {
+                Logger.info(`进度核对：本节【${(item.name || "").trim()}】已达标（已学），提前切换下一节`);
+                LegacyState.clearNodeRetry(this._nodeId);
+                await this._advanceToNextNode();
+            }
+        } catch (err) {
+            if (err instanceof OfflineError) {
+                await this.onlineGuard.handleOffline(err.message);
+            }
+        }
+    }
+
+    async _handleHardCapTimeout() {
+        if (this._endedHandling || this._advancing) return;
+        this._endedHandling = true;
+        this._clearRuntimeTimers();
+
+        const capMin = (this._getHardCapSeconds() / 60).toFixed(1);
+        Logger.warn(`当前章节停留已达动态上限（${capMin} 分钟），立即核对服务端学时状态...`);
+        try {
+            const item = await this._querySingleNodeState(this._nodeCourseId, this._nodeId, this._nodePage);
+            if (item && isItemLearned(item)) {
+                Logger.info("服务端已标记本节「已学」，切换下一节");
+                LegacyState.clearNodeRetry(this._nodeId);
+                await this._advanceToNextNode();
+                return;
+            }
+            const retries = LegacyState.incrementNodeRetry(this._nodeId);
+            if (retries <= MAX_NODE_RETRY) {
+                Logger.warn(`本节超时仍未达标，刷新页面补刷一次（第 ${retries}/${MAX_NODE_RETRY} 次）`);
+                this.ui.updateStatus("本节超时未达标，刷新补刷...");
+                await Utils.pause(1.5);
+                window.location.reload();
+                return;
+            }
+            Logger.warn("本节超时且重试后仍未达标，暂时跳过以避免阻塞后续章节");
+            LegacyState.addBlockedNode(this._nodeId);
+            await this._advanceToNextNode();
+        } catch (err) {
+            if (err instanceof OfflineError) {
+                await this.onlineGuard.handleOffline(err.message);
+                return;
+            }
+            Logger.warn(`超时核对异常（${err.message}），刷新重试`);
+            window.location.reload();
+        } finally {
+            this._endedHandling = false;
+        }
+    }
+
+    /** 视频播完：等待 5 秒让末次学时上报落库，再查单页接口决定切下一节或有限补播 */
+    async _onVideoEnded() {
+        if (this._endedHandling || this._advancing || !LegacyState.isRunning()) return;
+        this._endedHandling = true;
+        this._clearRuntimeTimers();
+
+        this.ui.updateStatus(`本节播放结束，等待 ${ENDED_SETTLE_SEC} 秒确认学时落库...`);
+        Logger.info(`本节视频播放结束，等待 ${ENDED_SETTLE_SEC} 秒确认服务端进度...`);
+        await Utils.pause(ENDED_SETTLE_SEC);
+        if (!LegacyState.isRunning()) {
+            this._endedHandling = false;
+            return;
+        }
+
+        try {
+            const item = await this._querySingleNodeState(this._nodeCourseId, this._nodeId, this._nodePage);
+            if (!item || isItemLearned(item)) {
+                Logger.info("服务端已确认本节完成，继续获取下一个未完成章节");
+                LegacyState.clearNodeRetry(this._nodeId);
+                this._endedHandling = false;
+                await this._advanceToNextNode();
+                return;
+            }
+
+            const retries = LegacyState.incrementNodeRetry(this._nodeId);
+            if (retries <= MAX_NODE_RETRY) {
+                Logger.warn(`服务端暂显示未完成（进度 ${item.progress || "?"}），补播一次并在达标后立即切走`);
+                this.ui.updateStatus("学时未满，补播中（达标自动切走）...");
+                const video = document.querySelector(SELECTORS.VIDEO);
+                if (video) {
+                    try {
+                        video.currentTime = 0;
+                    } catch { }
+                }
+                this._endedHandling = false;
+                await this._startNodeSession();
+                return;
+            }
+
+            Logger.warn("本节补播后仍未标记「已学」，暂时跳过进入下一节");
+            LegacyState.addBlockedNode(this._nodeId);
+            this._endedHandling = false;
+            await this._advanceToNextNode();
+        } catch (err) {
+            this._endedHandling = false;
+            if (err instanceof OfflineError) {
+                await this.onlineGuard.handleOffline(err.message);
+                return;
+            }
+            Logger.warn(`播完核对失败（${err.message}），直接查找下一个未完成章节`);
+            await this._advanceToNextNode();
+        }
+    }
+
+    async _querySingleNodeState(courseId, nodeId, page) {
+        const data = await this._fetchStudyRecordPage(courseId, page);
+        const found = data.list.find(it => String(it.id) === String(nodeId));
+        return found || null;
+    }
+
+    async _handleErrorPage() {
+        const errorMsg = document.querySelector("#error-main .name")?.innerText
+            || document.querySelector(".name")?.innerText
+            || "";
+        if (!LegacyState.isRunning()) {
+            this.ui.updateStatus(`页面提示：${errorMsg || "遇到错误页"}`);
+            return;
+        }
+
+        const currentNodeId = new URLSearchParams(window.location.search).get("nodeId")
+            || LegacyState.getCurrentNode()?.nodeId;
+        if (currentNodeId) {
+            Logger.warn(`遇到错误页（${errorMsg}），跳过章节 ${currentNodeId}`);
+            LegacyState.addBlockedNode(currentNodeId);
+        }
+        this.ui.updateStatus("章节异常，切换下一未完成章节...");
+        await Utils.pause(2);
+        await this._advanceToNextNode();
+    }
+}

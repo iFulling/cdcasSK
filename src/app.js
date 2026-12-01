@@ -9,6 +9,8 @@ import { CaptchaHandler } from "./features/captcha-handler.js";
 import { ExamSolver } from "./features/exam-solver.js";
 import { installMultiTabGuard } from "./features/multi-tab-guard.js";
 import { StudyRecordBrush } from "./features/study-record-brush.js";
+import { OnlineGuard } from "./features/online-guard.js";
+import { LegacyBrush } from "./features/legacy-brush.js";
 
 export class App {
     constructor() {
@@ -17,6 +19,8 @@ export class App {
         this.captchaHandler = new CaptchaHandler(this.ui);
         this.examSolver = new ExamSolver(this.ui);
         this.studyBrush = new StudyRecordBrush(this.ui);
+        this.onlineGuard = new OnlineGuard(this.ui, this.captchaHandler);
+        this.legacyBrush = new LegacyBrush(this.ui, this.videoPlayer, this.captchaHandler, this.onlineGuard);
         this.checkTimer = null;
         this._routeTimer = null;
         this._noticeHref = null;
@@ -26,16 +30,21 @@ export class App {
         if (!this._checkFirstUse()) return;
         // 必须在 UI 之前，配置面板渲染时要读到迁移后的值
         ConfigManager.migrate();
-        this._checkCourseChange();
+        if (detectShell() !== SHELL.LEGACY) {
+            this._checkCourseChange();
+        }
         this.ui.init();
         this._initRouteListener();
         Logger.info(`安装过老版本的需要把老版本删除或者禁用。`);
         Logger.info(`如果一直放同一个视频，就把页面停留最大时间设置成0`);
         Logger.info(`刷课助手 v${CONFIG.VERSION} 启动`);
-        this._setupPageTimeout();
+        if (detectShell() !== SHELL.LEGACY) {
+            this._setupPageTimeout();
+        }
         this._initVisibilityListener();
         // 要在页面那个每秒检测下一次执行前装好，装晚了只会多弹一次窗，不影响后续
         installMultiTabGuard();
+        this.onlineGuard.start();
         document.addEventListener("sk:brush_start", () => this.studyBrush.start());
         document.addEventListener("sk:brush_stop", () => this.studyBrush.stop());
         this.captchaHandler.startObserver();
@@ -154,9 +163,37 @@ export class App {
     _checkUrl() {
         const href = window.location.href;
         const pathname = window.location.pathname;
+        const shell = detectShell();
         const savedStage = GM_getValue("sk_video_stage");
         if (savedStage) {
             ConfigManager.videoStage = savedStage;
+        }
+
+        if (EXAM_PATHS.includes(pathname)) {
+            this._startExamMode();
+            return;
+        }
+
+        if (href.includes("/login")) {
+            const handledByRelogin = shell === SHELL.LEGACY && this.onlineGuard.handleLoginPage();
+            if (!handledByRelogin) {
+                this._autoFillLoginFields();
+                this.captchaHandler.checkAndSolveLogin();
+            }
+            if (!this._recaptchaBound) {
+                this._recaptchaBound = true;
+                document.addEventListener("sk:recaptcha_login", () => {
+                    this.captchaHandler.solveLoginCaptcha();
+                });
+            }
+            return;
+        }
+
+        // 旧壳（英华）统一交由 LegacyBrush 接管：登录后自动翻页采课、工具栏选课、按需分页刷课与多开协调
+        if (shell === SHELL.LEGACY) {
+            this.isVideoMode = pathname.includes("/node");
+            this.legacyBrush.handlePageEnter();
+            return;
         }
 
         if (document.getElementById("error-main") || document.querySelector(".errormain")) {
@@ -165,16 +202,8 @@ export class App {
         }
         if (href.includes("/node") || pathname === "/student/course-study") {
             this._startVideoMode();
-        } else if (EXAM_PATHS.includes(pathname)) {
-            this._startExamMode();
-        } else if (href.includes("/login")) {
-            this._autoFillLoginFields();
-            this.captchaHandler.checkAndSolveLogin();
-            document.addEventListener("sk:recaptcha_login", () => {
-                this.captchaHandler.solveLoginCaptcha();
-            });
         } else if (href.includes("/user/study_record") || href.includes("course-study-record")) {
-            if (detectShell() === SHELL.VUE) {
+            if (shell === SHELL.VUE) {
                 // 新壳没有旧壳那种能逐行读的表格，改用工具栏的「开始刷课」走接口补刷
                 // 刷课途中和全部完成后，站点再触发路由回调都不要覆盖当前提示
                 if (!this.studyBrush.running && !this.studyBrush.finished) {
