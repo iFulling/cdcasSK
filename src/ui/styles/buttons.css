@@ -1,0 +1,168 @@
+/* ================= 按钮 ================= */
+.sk-log-btn {
+    position: relative;
+    display: inline-flex;
+    min-width: 0;
+    min-height: 34px;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    gap: 6px;
+    margin: 0;
+    padding: 7px 11px;
+    appearance: none;
+    background: var(--sk-surface-raised);
+    border: 1px solid var(--sk-border);
+    border-radius: 7px;
+    color: var(--sk-text-dim);
+    font-family: var(--sk-font-ui);
+    font-size: 12px;
+    font-weight: 650;
+    line-height: 1.2;
+    letter-spacing: 0;
+    text-align: center;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition:
+        color 0.16s ease,
+        background-color 0.16s ease,
+        border-color 0.16s ease,
+        box-shadow 0.2s ease,
+        transform 0.14s ease;
+}
+
+.sk-log-btn:hover {
+    background: var(--sk-surface-strong);
+    border-color: var(--sk-border-strong);
+    color: var(--sk-text);
+}
+
+.sk-log-btn:active {
+    transform: translateY(1px) scale(0.985);
+}
+
+.sk-log-btn:focus-visible,
+.sk-log-popup input:focus-visible,
+.sk-log-popup textarea:focus-visible,
+.sk-log-popup select:focus-visible,
+.sk-min-icon:focus-visible {
+    outline: 2px solid var(--sk-accent);
+    outline-offset: 2px;
+}
+
+.sk-log-btn:disabled {
+    opacity: 0.58;
+    cursor: wait;
+    transform: none;
+}
+
+/* 刷课按钮是互斥开关，禁用态表示「当前不能点」，不是「正在处理」 */
+.sk-brush-start:disabled,
+.sk-brush-stop:disabled {
+    cursor: not-allowed;
+}
+
+.sk-log-btn[aria-busy="true"] {
+    padding-right: 30px;
+}
+
+.sk-log-btn[aria-busy="true"]::after {
+    content: "";
+    position: absolute;
+    right: 10px;
+    width: 11px;
+    height: 11px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: sk-spin 0.7s linear infinite;
+}
+
+@keyframes sk-spin {
+    to { transform: rotate(360deg); }
+}
+
+.sk-tab-btn {
+    min-height: 32px;
+    padding: 6px 13px;
+    background: transparent;
+    border-color: transparent;
+    border-radius: 6px;
+    color: var(--sk-text-faint);
+}
+
+.sk-tab-btn:hover {
+    background: rgba(255, 255, 255, 0.045);
+    border-color: transparent;
+}
+
+.sk-tab-btn.active {
+    background: var(--sk-surface-strong);
+    border-color: var(--sk-border);
+    box-shadow: inset 0 -2px 0 var(--sk-accent);
+    color: var(--sk-text);
+}
+
+.sk-log-close {
+    width: 32px;
+    min-height: 32px;
+    padding: 0;
+    background: transparent;
+    border-color: transparent;
+    border-radius: 7px;
+    color: var(--sk-text-faint);
+    font-family: var(--sk-font-ui);
+    font-size: 20px;
+    font-weight: 400;
+}
+
+.sk-log-close:hover {
+    background: var(--sk-danger-soft);
+    border-color: rgba(239, 139, 130, 0.18);
+    color: var(--sk-danger);
+}
+
+.sk-btn-primary,
+.sk-log-btn.primary {
+    background: var(--sk-accent);
+    border-color: var(--sk-accent);
+    color: var(--sk-accent-ink);
+    font-weight: 800;
+    box-shadow: 0 6px 18px rgba(82, 187, 137, 0.18);
+}
+
+.sk-btn-primary:hover,
+.sk-log-btn.primary:hover {
+    background: #8be0b6;
+    border-color: #8be0b6;
+    color: var(--sk-accent-ink);
+    box-shadow: 0 8px 24px rgba(82, 187, 137, 0.26);
+}
+
+.sk-btn-secondary,
+.sk-btn-blue {
+    background: var(--sk-blue-soft);
+    border-color: rgba(130, 184, 237, 0.26);
+    color: #a9cff5;
+}
+
+.sk-btn-secondary:hover,
+.sk-btn-blue:hover {
+    background: rgba(130, 184, 237, 0.18);
+    border-color: rgba(130, 184, 237, 0.4);
+    color: #d3e8fc;
+}
+
+.sk-btn-danger {
+    background: var(--sk-danger-soft);
+    border-color: rgba(239, 139, 130, 0.25);
+    color: var(--sk-danger);
+}
+
+.sk-btn-danger:hover {
+    background: rgba(239, 139, 130, 0.18);
+    border-color: rgba(239, 139, 130, 0.4);
+    color: #ffc0ba;
+}

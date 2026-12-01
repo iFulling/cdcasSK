@@ -1,0 +1,457 @@
+/* ================= 配置页 ================= */
+.sk-config-banner {
+    display: flex;
+    min-height: 39px;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 9px 14px;
+    background: var(--sk-warn-soft);
+    border-bottom: 1px solid rgba(233, 185, 104, 0.16);
+    color: #dfc08d;
+    font-size: 11.5px;
+    font-weight: 650;
+    text-align: center;
+}
+
+.sk-config-banner > span {
+    width: 6px;
+    height: 6px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: var(--sk-warn);
+}
+
+.sk-config-nav {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    padding: 8px 10px;
+    background: rgba(17, 20, 18, 0.96);
+    border-bottom: 1px solid var(--sk-border-strong);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+.sk-config-nav-btn {
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 5px;
+    background: transparent;
+    border-color: transparent;
+    color: var(--sk-text-faint);
+    font-size: 11.5px;
+}
+
+.sk-config-nav-btn:hover {
+    background: var(--sk-surface-raised);
+    border-color: transparent;
+}
+
+.sk-config-nav-btn.active {
+    background: var(--sk-surface-strong);
+    border-color: var(--sk-border);
+    box-shadow: inset 0 -2px 0 var(--sk-accent);
+    color: var(--sk-text);
+}
+
+.sk-config-section {
+    display: none;
+    padding: 16px;
+    min-height: 0;
+    flex: 1 0 auto;
+    background: transparent;
+    border-bottom: 1px solid var(--sk-border);
+}
+
+.sk-config-section.active {
+    display: block;
+    animation: sk-config-pane-enter 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sk-config-pane-enter {
+    from { opacity: 0; transform: translateX(5px); }
+    to { opacity: 1; transform: translateX(0); }
+}
+
+.sk-section-heading {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 13px;
+}
+
+.sk-section-control {
+    display: inline-flex;
+    min-width: 0;
+    align-items: center;
+    gap: 9px;
+    color: var(--sk-text-dim);
+    font-size: 11.5px;
+    font-weight: 650;
+    white-space: nowrap;
+}
+
+.sk-section-heading h3,
+.sk-doc h3 {
+    margin: 0;
+    color: var(--sk-text);
+    font-family: var(--sk-font-ui);
+    font-size: 14px;
+    font-weight: 750;
+    line-height: 1.4;
+    letter-spacing: 0;
+}
+
+.sk-section-heading h3::before {
+    content: "";
+    display: inline-block;
+    width: 3px;
+    height: 14px;
+    margin-right: 8px;
+    border-radius: 2px;
+    background: var(--sk-accent);
+    vertical-align: -2px;
+}
+
+.sk-section-tag {
+    min-height: 24px;
+    padding: 3px 8px;
+    background: var(--sk-surface-raised);
+    color: var(--sk-text-faint);
+    font-size: 10px;
+    font-weight: 650;
+}
+
+.sk-config-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.7fr);
+    gap: 12px;
+}
+
+.sk-config-item {
+    min-width: 0;
+}
+
+.sk-config-item--wide {
+    grid-column: 1 / -1;
+}
+
+.sk-config-item label,
+.sk-setting-row > label:first-child {
+    display: block;
+    margin: 0 0 6px;
+    color: var(--sk-text-dim);
+    font-size: 11.5px;
+    font-weight: 650;
+    line-height: 1.45;
+}
+
+.sk-log-popup input,
+.sk-log-popup textarea,
+.sk-log-popup select {
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 8px 10px;
+    appearance: none;
+    background: var(--sk-surface-inset);
+    border: 1px solid var(--sk-border);
+    border-radius: 7px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.015);
+    color: var(--sk-text);
+    font-family: var(--sk-font-ui);
+    font-size: 12.5px;
+    line-height: 1.45;
+    letter-spacing: 0;
+    transition: border-color 0.16s ease, box-shadow 0.18s ease, background-color 0.16s ease;
+}
+
+.sk-log-popup input,
+.sk-log-popup select {
+    min-height: 38px;
+}
+
+.sk-log-popup select {
+    padding-right: 30px;
+    background-image:
+        linear-gradient(45deg, transparent 50%, var(--sk-text-faint) 50%),
+        linear-gradient(135deg, var(--sk-text-faint) 50%, transparent 50%);
+    background-position:
+        calc(100% - 15px) 16px,
+        calc(100% - 10px) 16px;
+    background-repeat: no-repeat;
+    background-size: 5px 5px, 5px 5px;
+    cursor: pointer;
+}
+
+.sk-log-popup textarea {
+    min-height: 96px;
+    resize: vertical;
+    font-family: var(--sk-font-mono);
+    font-size: 11.5px;
+    line-height: 1.65;
+}
+
+.sk-log-popup input::placeholder,
+.sk-log-popup textarea::placeholder {
+    color: #687169;
+    opacity: 1;
+}
+
+.sk-log-popup input:hover,
+.sk-log-popup textarea:hover,
+.sk-log-popup select:hover {
+    border-color: var(--sk-border-strong);
+}
+
+.sk-log-popup input:focus,
+.sk-log-popup textarea:focus,
+.sk-log-popup select:focus {
+    background-color: #121713;
+    border-color: var(--sk-accent-strong);
+    box-shadow: 0 0 0 3px var(--sk-ring);
+    outline: none;
+}
+
+.sk-config-hint,
+.sk-inline-result {
+    display: block;
+    margin-top: 5px;
+    color: var(--sk-text-faint);
+    font-size: 10.5px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+
+.sk-inline-result:empty {
+    min-height: 0;
+    margin-top: 0;
+}
+
+.sk-inline-result[data-state="success"] { color: var(--sk-accent); }
+.sk-inline-result[data-state="loading"] { color: var(--sk-warn); }
+.sk-inline-result[data-state="error"] { color: var(--sk-danger); }
+
+.sk-model-status {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.sk-model-state {
+    display: flex;
+    min-width: 0;
+    min-height: 62px;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    padding: 9px 10px;
+    background: var(--sk-surface-inset);
+    border: 1px solid var(--sk-border);
+    border-radius: 7px;
+}
+
+.sk-model-state > span {
+    color: var(--sk-text-faint);
+    font-size: 10.5px;
+    line-height: 1.35;
+}
+
+.sk-status-value {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 6px;
+    color: var(--sk-text-dim);
+    font-size: 11.5px;
+    font-weight: 750;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.sk-status-value::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: var(--sk-text-faint);
+}
+
+.sk-status-value[data-state="ready"] { color: var(--sk-accent); }
+.sk-status-value[data-state="ready"]::before { background: var(--sk-accent); }
+.sk-status-value[data-state="missing"] { color: var(--sk-danger); }
+.sk-status-value[data-state="missing"]::before { background: var(--sk-danger); }
+
+.sk-model-import-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.sk-model-import-actions .sk-log-btn {
+    width: 100%;
+    padding-inline: 7px;
+}
+
+.sk-model-import-actions #btn-import-wasm {
+    background: var(--sk-blue-soft);
+    border-color: rgba(130, 184, 237, 0.25);
+    color: #b7d7f7;
+}
+
+.sk-ai-model-input-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+}
+
+.sk-ai-model-input-row .sk-log-btn {
+    min-width: 88px;
+}
+
+.sk-ai-model-select {
+    margin-top: 8px !important;
+}
+
+.sk-config-actions {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+}
+
+.sk-ai-actions .sk-inline-result {
+    min-width: 0;
+    margin-top: 0;
+    flex: 1 1 auto;
+}
+
+.sk-setting-list {
+    margin-top: 12px;
+    border-top: 1px solid var(--sk-border);
+}
+
+.sk-setting-row {
+    display: flex;
+    min-height: 50px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    border-bottom: 1px solid var(--sk-border);
+}
+
+.sk-setting-row > label:first-child {
+    margin: 0;
+}
+
+.sk-config-reveal {
+    padding-top: 12px;
+}
+
+#cfg-auto-fill-tip,
+#cfg-auto-fill-fields,
+#cfg-auto-fill-fields-pwd {
+    animation: sk-reveal-setting 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sk-reveal-setting {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.sk-note {
+    margin-bottom: 12px;
+    padding: 10px 11px;
+    background: var(--sk-warn-soft);
+    border: 1px solid rgba(233, 185, 104, 0.2);
+    border-radius: 7px;
+    color: #d6bd92;
+    font-size: 11px;
+    line-height: 1.6;
+}
+
+.sk-config-actions--sticky {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    flex: 0 0 auto;
+    margin-top: 0;
+    padding: 12px 16px 14px;
+    background: rgba(17, 20, 18, 0.94);
+    border-top: 1px solid var(--sk-border-strong);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+.sk-save-button {
+    width: 100%;
+    min-height: 42px;
+}
+
+/* ================= 开关 ================= */
+.sk-switch {
+    position: relative;
+    display: inline-flex;
+    width: 44px;
+    height: 24px;
+    flex: 0 0 auto;
+    margin: 0;
+    cursor: pointer;
+}
+
+.sk-switch input {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    width: 100%;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    opacity: 0;
+    cursor: pointer;
+}
+
+.sk-slider {
+    position: absolute;
+    inset: 0;
+    background: var(--sk-surface-strong);
+    border: 1px solid var(--sk-border-strong);
+    border-radius: 999px;
+    transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.sk-slider::before {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 16px;
+    height: 16px;
+    background: #c9d0ca;
+    border-radius: 50%;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.18s ease;
+}
+
+.sk-switch input:checked + .sk-slider {
+    background: var(--sk-accent-strong);
+    border-color: var(--sk-accent-strong);
+}
+
+.sk-switch input:checked + .sk-slider::before {
+    transform: translateX(20px);
+    background: #ffffff;
+}
+
+.sk-switch input:focus-visible + .sk-slider {
+    box-shadow: 0 0 0 3px var(--sk-ring);
+}

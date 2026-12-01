@@ -1,0 +1,194 @@
+/* ================= 响应式与无障碍 ================= */
+@media (max-width: 560px) {
+    .sk-log-popup {
+        top: 8px;
+        left: 8px;
+        width: calc(100vw - 16px);
+        height: calc(100dvh - 16px);
+        min-height: 0;
+        max-width: none;
+        border-radius: 9px;
+        transform-origin: top center;
+    }
+
+    .sk-log-topbar {
+        min-height: 58px;
+        gap: 10px;
+        padding: 10px 9px 8px 11px;
+    }
+
+    .sk-brand-mark {
+        width: 32px;
+        height: 32px;
+    }
+
+    .sk-log-title {
+        max-width: 150px;
+        font-size: 13px;
+    }
+
+    .sk-log-subtitle,
+    .sk-log-version {
+        display: none;
+    }
+
+    .sk-log-actions {
+        padding: 0 7px 8px;
+    }
+
+    .sk-tab-btn {
+        min-height: 36px;
+        padding-inline: 14px;
+    }
+
+    .sk-log-overview {
+        padding: 14px 13px 12px;
+    }
+
+    .sk-log-toolbar {
+        padding: 8px;
+    }
+
+    .sk-config-section {
+        padding: 14px 13px;
+    }
+
+    .sk-config-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .sk-config-item--wide {
+        grid-column: auto;
+    }
+
+    .sk-config-actions--sticky {
+        padding: 10px 12px 12px;
+    }
+
+    .sk-doc {
+        padding: 16px 14px 22px;
+    }
+
+    .sk-panel {
+        top: 10px;
+        right: 10px;
+        max-width: calc(100vw - 20px);
+    }
+
+    .sk-panel.is-console-open {
+        opacity: 0;
+        visibility: hidden;
+        transform: translateY(-6px);
+        transition: opacity 0.12s ease, transform 0.16s ease, visibility 0s linear 0.16s;
+    }
+
+    .sk-min-icon {
+        top: 10px;
+        left: 10px;
+    }
+}
+
+@media (max-width: 390px) {
+    .sk-log-title {
+        max-width: 132px;
+    }
+
+    .sk-model-status {
+        gap: 6px;
+    }
+
+    .sk-model-state {
+        min-height: 58px;
+        padding: 8px 7px;
+    }
+
+    .sk-model-state > span,
+    .sk-status-value {
+        font-size: 10px;
+    }
+
+    .sk-ai-model-input-row {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .sk-ai-model-input-row .sk-log-btn {
+        width: 100%;
+    }
+
+    .sk-donate-grid {
+        gap: 8px;
+    }
+}
+
+@media (max-height: 500px) {
+    .sk-log-popup {
+        min-height: 0;
+    }
+
+    .sk-log-subtitle {
+        display: none;
+    }
+
+    .sk-log-topbar {
+        min-height: 52px;
+        padding-top: 8px;
+        padding-bottom: 6px;
+    }
+}
+
+@media (pointer: coarse) {
+    .sk-log-btn:not(.sk-course-move-btn):not(.sk-course-mini-btn):not(.sk-course-popover-close) {
+        min-height: 44px;
+    }
+
+    .sk-log-close:not(.sk-course-popover-close) {
+        width: 44px;
+    }
+
+    .sk-switch {
+        width: 48px;
+        height: 28px;
+    }
+
+    .sk-slider::before {
+        width: 20px;
+        height: 20px;
+    }
+
+    .sk-switch input:checked + .sk-slider::before {
+        transform: translateX(20px);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .sk-log-popup,
+    .sk-log-popup *,
+    .sk-log-popup *::before,
+    .sk-log-popup *::after,
+    .sk-panel,
+    .sk-min-icon,
+    .sk-min-icon * {
+        scroll-behavior: auto !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+}
+
+@media (forced-colors: active) {
+    .sk-log-popup,
+    .sk-panel,
+    .sk-min-icon,
+    .sk-log-btn,
+    .sk-log-popup input,
+    .sk-log-popup textarea,
+    .sk-log-popup select {
+        border: 1px solid CanvasText;
+    }
+
+    /* 品牌图标换成图片后不再依赖填充色表意，交回系统配色即可 */
+    .sk-btn-primary,
+    .sk-log-btn.primary {
+        forced-color-adjust: none;
+    }
+}

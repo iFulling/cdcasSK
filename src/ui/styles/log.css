@@ -1,0 +1,194 @@
+/* ================= 标签页容器 ================= */
+.sk-tab-content {
+    display: none;
+    min-width: 0;
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-color: rgba(226, 235, 228, 0.2) transparent;
+    scrollbar-width: thin;
+}
+
+.sk-tab-content.active {
+    display: flex;
+    flex-direction: column;
+    animation: sk-tab-enter 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sk-tab-enter {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.sk-tab-content::-webkit-scrollbar,
+.sk-log-content::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+
+.sk-tab-content::-webkit-scrollbar-track,
+.sk-log-content::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.sk-tab-content::-webkit-scrollbar-thumb,
+.sk-log-content::-webkit-scrollbar-thumb {
+    background: rgba(226, 235, 228, 0.18);
+    border: 2px solid transparent;
+    border-radius: 6px;
+    background-clip: padding-box;
+}
+
+.sk-tab-content::-webkit-scrollbar-thumb:hover,
+.sk-log-content::-webkit-scrollbar-thumb:hover {
+    background: rgba(226, 235, 228, 0.3);
+    background-clip: padding-box;
+}
+
+/* ================= 日志页 ================= */
+#sk-tab-log {
+    overflow: hidden;
+}
+
+.sk-log-overview {
+    display: flex;
+    min-width: 0;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 17px 16px 14px;
+    background:
+        linear-gradient(135deg, rgba(121, 215, 168, 0.055), transparent 58%),
+        var(--sk-surface);
+    border-bottom: 1px solid var(--sk-border);
+}
+
+.sk-current-state {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.sk-overline {
+    color: var(--sk-text-faint);
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1.35;
+    letter-spacing: 0;
+}
+
+.sk-current-state strong {
+    display: block;
+    color: var(--sk-text);
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.sk-log-counter {
+    flex: 0 0 auto;
+    min-height: 27px;
+    gap: 4px;
+    padding: 4px 9px;
+    background: var(--sk-surface-raised);
+    color: var(--sk-text-faint);
+    font-size: 10.5px;
+}
+
+.sk-log-counter strong {
+    color: var(--sk-accent);
+    font-family: var(--sk-font-mono);
+    font-size: 11px;
+}
+
+.sk-log-toolbar {
+    display: flex;
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    gap: 7px;
+    padding: 9px 12px;
+    background: rgba(23, 27, 24, 0.82);
+    border-bottom: 1px solid var(--sk-border);
+}
+
+.sk-log-content {
+    position: relative;
+    min-width: 0;
+    min-height: 180px;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 9px 12px 15px;
+    background:
+        repeating-linear-gradient(0deg, transparent 0, transparent 27px, rgba(255, 255, 255, 0.018) 28px),
+        var(--sk-surface-inset);
+    font-family: var(--sk-font-mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+}
+
+.sk-log-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--sk-text-faint);
+    font-family: var(--sk-font-ui);
+    font-size: 12px;
+}
+
+.sk-log-empty::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    margin-right: 8px;
+    border: 1px solid var(--sk-border-strong);
+    border-radius: 50%;
+}
+
+.sk-log-item {
+    position: relative;
+    padding: 6px 7px 6px 22px;
+    border-bottom: 1px solid rgba(226, 235, 228, 0.055);
+    color: var(--sk-blue);
+    overflow-wrap: anywhere;
+    animation: sk-log-enter 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sk-log-item:last-child {
+    border-bottom-color: transparent;
+}
+
+.sk-log-item::before {
+    content: "";
+    position: absolute;
+    top: 12px;
+    left: 8px;
+    width: 6px;
+    height: 6px;
+    border: 1px solid currentColor;
+    border-radius: 2px;
+    background: currentColor;
+    box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);
+    opacity: 0.86;
+}
+
+.sk-log-item.warn { color: var(--sk-warn); }
+.sk-log-item.error { color: var(--sk-danger); }
+
+/* 操作指引类提示：换主题描边色 + 加粗 + 左侧竖条，比普通日志显眼一档 */
+.sk-log-item.notice {
+    color: var(--sk-accent);
+    font-weight: 600;
+    padding-left: 24px;
+    background: color-mix(in srgb, var(--sk-accent) 9%, transparent);
+    box-shadow: inset 2px 0 0 var(--sk-accent);
+}
+
+@keyframes sk-log-enter {
+    from { opacity: 0; transform: translateX(-5px); }
+    to { opacity: 1; transform: translateX(0); }
+}
