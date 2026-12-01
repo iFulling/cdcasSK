@@ -85,6 +85,7 @@ export class LegacyBrush {
         this._stopProbeLoop = null;
         this._waitTimer = null;
         this._advancing = false;
+        this._scanningIndex = false;
         this._endedHandling = false;
         this._nonVideoSkipping = false;
         this._nodeStartedAt = 0;
@@ -260,36 +261,35 @@ export class LegacyBrush {
         }
     }
 
-    /* ==================== 个人中心自动翻页采集 ==================== */
+    /* ==================== 个人中心课程采集（第 1 页读 DOM，其余页后台静默解析不跳转） ==================== */
 
     async _handleUserIndexPage(forceFullScan) {
+        if (this._scanningIndex) return;
         const params = new URLSearchParams(window.location.search);
         const kind = params.get("kind");
         if (kind && kind !== "run") {
             return;
         }
         const activeTab = document.querySelector(".user-tabs .item a.on");
-        if (activeTab && /已结束|报名中/.test(activeTab.innerText || "")) {
+        if (activeTab && /已结束|报名中/.test(activeTab.textContent || "")) {
             return;
         }
 
-        const accountId = document.querySelector(".user-head .con .name span")?.innerText?.trim() || "";
+        const accountId = document.querySelector(".user-head .con .name span")?.textContent?.trim() || "";
         const accountChanged = LegacyState.syncAccountId(accountId);
         if (accountChanged) {
             Logger.info(`检测到账号切换（${accountId}），已清空旧课程缓存与已选课程`);
         }
 
-        const { unfinished, completedIds } = this._parseIndexCoursesDom();
+        const { unfinished, completedIds } = this._parseIndexCoursesDom(document);
         const pageInfo = this._parseIndexPageInfo();
         const currentPage = pageInfo?.current || 1;
         const totalPages = pageInfo?.total || 1;
 
-        let scan = LegacyState.getIndexScan();
-        const needAutoScan = forceFullScan
-            || !!(scan && scan.active)
-            || (LegacyState.getAvailableCourses().length === 0 && totalPages > 1 && currentPage === 1);
+        // 仅在“刚登录强制全扫”或“本次登录尚未扫描过”时静默读取其余分页，绝不自动跳转页面
+        const needFullScan = forceFullScan || !LegacyState.hasScannedCourses();
 
-        if (!needAutoScan) {
+        if (!needFullScan) {
             if (totalPages === 1) {
                 LegacyState.saveAvailableCourses(unfinished, accountId);
             } else {
@@ -301,55 +301,93 @@ export class LegacyBrush {
             return;
         }
 
-        if (!scan || !scan.active) {
-            scan = {
-                active: true,
-                accountId,
-                courses: [],
-                visitedPages: [],
-            };
-        }
+        this._scanningIndex = true;
+        try {
+            const pageMap = new Map();
+            pageMap.set(currentPage, { unfinished, completedIds });
 
-        // 合并本页未完成课程（去重，按发现顺序保留）
-        const map = new Map(scan.courses.map(c => [String(c.courseId), c]));
-        for (const doneId of completedIds) {
-            map.delete(String(doneId));
-        }
-        for (const item of unfinished) {
-            map.set(String(item.courseId), item);
-        }
-        scan.courses = Array.from(map.values());
-        if (!scan.visitedPages.includes(currentPage)) {
-            scan.visitedPages.push(currentPage);
-        }
+            if (totalPages > 1) {
+                Logger.info(`正在读取其余分页课程（共 ${totalPages} 页）...`);
+                this.ui.updateStatus(`读取课程中 (1/${totalPages} 页)...`);
+                let fetched = 1;
+                for (let page = 1; page <= totalPages; page++) {
+                    if (page === currentPage) continue;
+                    await Utils.pause(0.3);
+                    try {
+                        const pageResult = await this._fetchUserIndexPageCourses(page);
+                        pageMap.set(page, pageResult);
+                        fetched++;
+                        this.ui.updateStatus(`读取课程中 (${fetched}/${totalPages} 页)...`);
+                    } catch (err) {
+                        if (err instanceof OfflineError) {
+                            await this.onlineGuard.handleOffline(err.message);
+                            return;
+                        }
+                        Logger.warn(`后台读取个人中心第 ${page} 页失败：${err.message}`);
+                    }
+                }
+            }
 
-        if (currentPage < totalPages && !scan.visitedPages.includes(currentPage + 1)) {
-            LegacyState.setIndexScan(scan);
-            Logger.info(`正在自动翻页采集未完成课程（第 ${currentPage}/${totalPages} 页，已找到 ${scan.courses.length} 门）...`);
-            this.ui.updateStatus(`采集课程中 (${currentPage}/${totalPages} 页)...`);
-            await Utils.pause(0.4);
-            const nextHref = this._resolveNextIndexHref(currentPage + 1);
-            window.location.href = nextHref;
-            return;
-        }
+            // 按 1..totalPages 的顺序合并所有未完成课程并去重
+            const map = new Map();
+            for (let page = 1; page <= totalPages; page++) {
+                const entry = pageMap.get(page);
+                if (!entry) continue;
+                for (const doneId of entry.completedIds) {
+                    map.delete(String(doneId));
+                }
+                for (const item of entry.unfinished) {
+                    map.set(String(item.courseId), item);
+                }
+            }
 
-        // 全部页面扫描完毕
-        LegacyState.saveAvailableCourses(scan.courses, accountId);
-        LegacyState.clearIndexScan();
-        LegacyState.setNeedGotoIndex(false);
-        this.ui.syncLegacyControls();
+            const courses = Array.from(map.values());
+            LegacyState.saveAvailableCourses(courses, accountId);
+            LegacyState.clearIndexScan();
+            LegacyState.setNeedGotoIndex(false);
+            this.ui.syncLegacyControls();
 
-        if (scan.courses.length > 0) {
-            Logger.notice(`课程采集完成（共 ${totalPages} 页），发现 ${scan.courses.length} 门未完成课程，请点击「选择课程」勾选并开始刷课`);
-            this.ui.updateStatus(`已发现 ${scan.courses.length} 门未完成课程，请选择课程`);
-        } else {
-            Logger.info(`课程采集完成（共 ${totalPages} 页），当前没有未完成的课程`);
-            this.ui.updateStatus("所有课程进度均为 100%");
+            if (courses.length > 0) {
+                Logger.notice(`课程采集完成（共 ${totalPages} 页），发现 ${courses.length} 门未完成课程，请点击「选择课程」勾选并开始刷课`);
+                this.ui.updateStatus(`已发现 ${courses.length} 门未完成课程，请选择课程`);
+            } else {
+                Logger.info(`课程采集完成（共 ${totalPages} 页），该账号的课程已全部完成`);
+                this.ui.updateStatus("该账号的课程已全部完成");
+            }
+        } finally {
+            this._scanningIndex = false;
         }
     }
 
-    _parseIndexCoursesDom() {
-        const items = document.querySelectorAll(".user-course .item");
+    async _fetchUserIndexPageCourses(page) {
+        const url = new URL("/user/index", window.location.origin);
+        url.searchParams.set("kind", "run");
+        if (page > 1) {
+            url.searchParams.set("page", String(page));
+        }
+        const res = await fetch(url.toString(), {
+            method: "GET",
+            credentials: "include",
+            headers: {
+                accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        });
+        if (res.redirected && res.url.includes("/login")) {
+            throw new OfflineError("读取个人中心分页被重定向至登录页");
+        }
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
+        const html = await res.text();
+        if (html.includes("id=\"loginForm\"") || html.includes("id='loginForm'")) {
+            throw new OfflineError("个人中心分页返回登录页，登录已失效");
+        }
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        return this._parseIndexCoursesDom(doc);
+    }
+
+    _parseIndexCoursesDom(root = document) {
+        const items = root.querySelectorAll(".user-course .item");
         const unfinished = [];
         const completedIds = [];
 
@@ -361,8 +399,8 @@ export class LegacyBrush {
             if (!match) return;
 
             const courseId = match[1];
-            const name = (nameLink?.innerText || item.querySelector(".name")?.innerText || `课程 ${courseId}`).trim();
-            const progressText = item.querySelector(".progress .txt")?.innerText?.trim() || "";
+            const name = (nameLink?.textContent || item.querySelector(".name")?.textContent || `课程 ${courseId}`).trim();
+            const progressText = item.querySelector(".progress .txt")?.textContent?.trim() || "";
             const progress = parseFloat(progressText);
 
             if (!Number.isNaN(progress) && progress >= 100) {
@@ -381,25 +419,13 @@ export class LegacyBrush {
     _parseIndexPageInfo() {
         const totalEl = document.querySelector(".pagebar-bbs .total");
         if (!totalEl) return null;
-        const match = (totalEl.innerText || "").match(/页次：\s*(\d+)\s*\/\s*(\d+)/)
-            || (totalEl.innerText || "").match(/(\d+)\s*\/\s*(\d+)/);
+        const match = (totalEl.textContent || "").match(/页次：\s*(\d+)\s*\/\s*(\d+)/)
+            || (totalEl.textContent || "").match(/(\d+)\s*\/\s*(\d+)/);
         if (!match) return null;
         return {
             current: parseInt(match[1], 10),
             total: parseInt(match[2], 10),
         };
-    }
-
-    _resolveNextIndexHref(nextPage) {
-        const nextLink = document.querySelector(".pagebar-bbs .list a.next:not(.disabled)");
-        const rawHref = nextLink?.getAttribute("href") || "";
-        if (rawHref && !rawHref.startsWith("javascript")) {
-            return rawHref;
-        }
-        const url = new URL("/user/index", window.location.origin);
-        url.searchParams.set("kind", "run");
-        url.searchParams.set("page", String(nextPage));
-        return url.pathname + url.search;
     }
 
     /* ==================== 分页按需查询 /user/study_record.json ==================== */
