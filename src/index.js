@@ -3,15 +3,17 @@ import { App } from "./app.js";
 
 function matchUrl() {
     let iconLink = document.querySelector("link[rel='shortcut icon']");
-    // 有些壳的 favicon 挂在带平台名的路径下（如 s2.yinghuaonline.com/…），拿它当第二道特征。
-    // 这里只判断「是不是本站」，不区分新旧壳 —— 壳的判定在 core/shell.js。
-    if (iconLink && /yuruixxkj|yinghua|canghui|gyxy|ruren|zjxkeji|yuncanjykeji|suwankj|haiqikeji|taiskeji|leykeji|qintaiyfkj|duxingkej|tuozhikj|jiuzhouzxkj|kangxingkeji|xinghanjjkj/.test(iconLink.getAttribute("href"))) {
+    // 有些壳的 favicon 挂在带平台名的路径下（如 /static/favicon/taiskeji.ico、s2.yinghuaonline.com/…），
+    // 拿它当学校独立域名的第二道特征。这里只判断「是不是本站」，不区分新旧壳 —— 壳的判定在 core/shell.js。
+    const iconHref = iconLink?.getAttribute("href") || "";
+    if (iconHref && /\/static\/favicon\/[^/]*(?:keji|kej|kj|kji)\.ico|yinghua|canghui|gyxy|ruren|xiyuweilai|hengqinlh/i.test(iconHref)) {
         return true;
     }
     const urls = ConfigManager.urls;
-    const currentUrl = window.location.hostname;
+    const currentUrl = window.location.hostname.toLowerCase();
     for (let i = 0; i < urls.length; i++) {
-        if (currentUrl.includes(urls[i].trim())) {
+        const rule = urls[i].trim().toLowerCase();
+        if (rule && currentUrl.includes(rule)) {
             return true;
         }
     }

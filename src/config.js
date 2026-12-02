@@ -2,7 +2,7 @@ export const CONFIG = {
     // 构建期由 vite.config.ts 从 package.json 注入，不要手改
     VERSION: __SCRIPT_VERSION__,
     DEFAULT: {
-        URLS: "suwankj.com|haiqikeji.com|taiskeji.com|leykeji.com|qintaiyfkj.com|duxingkej.com|tuozhikj.com|jiuzhouzxkj.com|kangxingkeji.com|xinghanjjkj.com",
+        URLS: "keji.com|kej.com|kj.com|kji.com|xiyuweilai.com|hengqinlh.com",
         TIMEOUT_MINUTES: 40
     },
     THRESHOLDS: {
