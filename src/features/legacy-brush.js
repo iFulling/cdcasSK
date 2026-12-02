@@ -8,6 +8,7 @@ import { BackgroundKeeper, createWorkerInterval } from "./background-keeper.js";
 import {
     installStudyAjaxGuard,
     installBackgroundPauseGuard,
+    topUpTailStudyTime,
     getStudyGuardSnapshot,
 } from "./study-guard.js";
 
@@ -27,6 +28,7 @@ const PROGRESS_PROBE_MS = 45 * 1000;
 const LEASE_WAIT_RETRY_MS = 30 * 1000;
 const PAGE_FETCH_DELAY_MS = 450;
 const ENDED_SETTLE_SEC = 5;
+const TAIL_TOPUP_MAX_GAP_SEC = 15;
 const STUDY_GUARD_RECENT_GROWTH_MS = 75 * 1000;
 const MAX_STALL_PROBES = 3;
 const MAX_NO_GROWTH_RELOADS = 5;
@@ -64,6 +66,11 @@ function formatDuration(sec) {
     return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${rr}` : `${mm}:${rr}`;
 }
 
+function isItemMarkedLearned(item) {
+    const text = stripHtml(item?.state);
+    return text.includes("已学") || text.includes("已完成");
+}
+
 /**
  * 章节视频完成判据：
  * - 优先比较服务端 `viewedDuration >= videoDuration`（仅当总时长 > 0），确保学时真正刷满 100%，
@@ -76,9 +83,8 @@ function isItemCompleted(item) {
     if (totalSec > 0) {
         return viewedSec >= totalSec;
     }
-    const text = stripHtml(item?.state);
     const progress = parseFloat(item?.progress);
-    return text.includes("已学") || text.includes("已完成") || (!Number.isNaN(progress) && progress >= 1);
+    return isItemMarkedLearned(item) || (!Number.isNaN(progress) && progress >= 1);
 }
 
 function isItemLocked(item) {
@@ -1081,6 +1087,36 @@ export class LegacyBrush {
                 await Utils.pause(1.5);
                 window.location.reload();
                 return;
+            }
+
+            // 小缺口收尾（如 06:05 / 06:07 只差几秒，且服务端已标「已学」）：真实等待足额墙上时间补齐尾秒，免去刷新重播
+            const total = parseDurationToSeconds(item.videoDuration);
+            const viewed = parseDurationToSeconds(item.viewedDuration);
+            const gap = total > 0 ? Math.max(0, total - viewed) : 0;
+            if (gap > 0 && gap <= TAIL_TOPUP_MAX_GAP_SEC && isItemMarkedLearned(item)) {
+                this.ui.updateStatus(`本节仅差 ${gap} 秒，补齐尾段学时中...`);
+                const toppedUp = await topUpTailStudyTime(this._nodeId, gap);
+                if (!LegacyState.isRunning()) return;
+                if (toppedUp) {
+                    await Utils.pause(2);
+                    if (!LegacyState.isRunning()) return;
+                    const recheck = await this._querySingleNodeState(this._nodeCourseId, this._nodeId, this._nodePage);
+                    if (recheck && isItemCompleted(recheck)) {
+                        const rTotal = parseDurationToSeconds(recheck.videoDuration);
+                        const rViewed = parseDurationToSeconds(recheck.viewedDuration);
+                        Logger.info(
+                            `尾段学时补齐成功（${formatDuration(rViewed)} / ${formatDuration(rTotal)}），切换下一节`
+                        );
+                        LegacyState.clearNodeProgressTrack(this._nodeId);
+                        this._endedHandling = false;
+                        await this._advanceToNextNode();
+                        return;
+                    }
+                    if (recheck) {
+                        await this._reloadForSupplement("尾段补齐后仍未满学时", recheck, false);
+                        return;
+                    }
+                }
             }
 
             await this._reloadForSupplement("本节播放结束但学时未满", item, false);

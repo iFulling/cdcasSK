@@ -1,5 +1,6 @@
 import { SELECTORS } from "../config.js";
 import { Logger } from "../core/logger.js";
+import { Utils } from "../core/utils.js";
 import { createWorkerInterval } from "./background-keeper.js";
 import { LegacyState } from "./legacy-state.js";
 
@@ -19,7 +20,8 @@ import { LegacyState } from "./legacy-state.js";
  *      立即向 `LegacyBrush` 派发事件触发刷新重连或掉线重登。
  */
 
-const SAFE_MARGIN_SEC = 2;
+const DEFAULT_MARGIN_SEC = 0;
+const CALIBRATED_MARGIN_SEC = 1;
 const TICK_MIN_GAP_MS = 985;
 const MAX_CONSECUTIVE_REJECTS = 3;
 const MAX_CONSECUTIVE_NO_GROWTH = 3;
@@ -48,6 +50,7 @@ const bridgeStats = {
 const session = {
     studyId: "",
     sessionStartMs: 0,
+    marginSec: DEFAULT_MARGIN_SEC,
     ackedStudyTime: 0,
     lastGrowthAt: 0,
     lastResponseAt: 0,
@@ -158,7 +161,7 @@ function computeSafeMaxStudyTime(studyId, nowMs) {
     if (!studyId || studyId === "0") return null;
     if (session.studyId !== studyId || session.sessionStartMs <= 0) return null;
     const elapsedSec = Math.floor((nowMs - session.sessionStartMs) / 1000);
-    return Math.max(session.ackedStudyTime, elapsedSec - SAFE_MARGIN_SEC);
+    return Math.max(session.ackedStudyTime, elapsedSec - session.marginSec);
 }
 
 /** 拦截页面 unload 时的 navigator.sendBeacon('/user/node/study', form)，防止最后一包超前 */
@@ -232,7 +235,7 @@ function dispatchStudyEvent(name, detail = {}) {
     document.dispatchEvent(new CustomEvent(name, { detail }));
 }
 
-function handleStudyResponse(rawRet, sentStudyId, sentStudyTime, respAt) {
+function handleStudyResponse(rawRet, sentStudyId, sentStudyTime, reqSentAt, respAt) {
     let ret = rawRet;
     if (typeof ret === "string") {
         try {
@@ -275,6 +278,7 @@ function handleStudyResponse(rawRet, sentStudyId, sentStudyTime, respAt) {
         Logger.warn(`服务端要求重置学习会话（state=1${msg ? "：" + msg : ""}），准备刷新页面重建会话`);
         session.studyId = "";
         session.sessionStartMs = 0;
+        session.marginSec = DEFAULT_MARGIN_SEC;
         session.ackedStudyTime = 0;
         dispatchStudyEvent("sk:study_session_reset", { message: msg || "state=1" });
         return;
@@ -290,8 +294,9 @@ function handleStudyResponse(rawRet, sentStudyId, sentStudyTime, respAt) {
             const serverElapsed = parseInt(match[5], 10) || 0;
             session.studyId = sid;
             session.ackedStudyTime = Math.max(session.ackedStudyTime, dbTime);
-            // 用服务端给出的真实耗时回推安全起点（预留 SAFE_MARGIN_SEC 秒余量）
-            session.sessionStartMs = respAt - Math.max(0, serverElapsed - SAFE_MARGIN_SEC) * 1000;
+            // 仅在实际撞到【1】时切换为 1 秒自适应安全余量，并按服务端真实耗时精准对齐起点
+            session.marginSec = CALIBRATED_MARGIN_SEC;
+            session.sessionStartMs = respAt - Math.max(0, serverElapsed) * 1000;
             Logger.warn(
                 `学时上报被拒（${sentStudyTime}s > 服务端耗时 ${serverElapsed}s），已自动对齐时间基线（库内 ${dbTime}s）`
             );
@@ -311,10 +316,13 @@ function handleStudyResponse(rawRet, sentStudyId, sentStudyTime, respAt) {
 
     if (sentStudyId === "0" || !session.studyId || session.studyId !== retSid) {
         session.studyId = retSid;
-        // 首次建会话：用响应到达时刻作最保守起点（必然 >= 服务端 beginTime），绝不超前
+        session.marginSec = DEFAULT_MARGIN_SEC;
+        // 首次建会话：取请求发出与响应到达中点作为服务端 beginTime 估计，避免人为多扣秒数导致播完差几秒
+        const rtt = Math.max(0, Math.min(2000, respAt - reqSentAt));
+        const estimatedServerNow = reqSentAt + Math.floor(rtt / 2);
         session.sessionStartMs = sentStudyId === "0"
-            ? respAt
-            : respAt - Math.max(0, sentStudyTime) * 1000;
+            ? estimatedServerNow
+            : estimatedServerNow - Math.max(0, sentStudyTime) * 1000;
         session.ackedStudyTime = Math.max(0, sentStudyTime);
         session.lastGrowthAt = respAt;
         session.consecutiveNoGrowth = 0;
@@ -377,7 +385,7 @@ export function installStudyAjaxGuard() {
 
         if (jqXHR && typeof jqXHR.done === "function") {
             jqXHR.done((ret) => {
-                handleStudyResponse(ret, sentSid, sentTime, Date.now());
+                handleStudyResponse(ret, sentSid, sentTime, nowMs, Date.now());
             });
         }
     });
@@ -429,6 +437,66 @@ export function installBackgroundPauseGuard() {
     }, true);
 
     bgPauseGuardInstalled = true;
+}
+
+/**
+ * 视频播完后若服务端已学时长仅差几秒（如 06:05 / 06:07）：
+ * 实打实等待足够墙上时间（确保不超前服务端 beginTime），用当前有效 studyId 补发一次最终学时，
+ * 避免为最后 1~15 秒的尾差刷新整页重新播放。
+ */
+export async function topUpTailStudyTime(nodeId, gapSec) {
+    const gap = Math.ceil(Number(gapSec) || 0);
+    if (!nodeId || gap <= 0 || gap > 15) return false;
+    if (!session.studyId || session.studyId === "0" || session.ackedStudyTime <= 0 || session.awaitingCaptcha) {
+        return false;
+    }
+
+    const targetStudyTime = session.ackedStudyTime + gap;
+    let waitMs = (gap + 1) * 1000;
+    if (session.sessionStartMs > 0) {
+        const minWallMs = session.sessionStartMs + (targetStudyTime + Math.max(1, session.marginSec)) * 1000;
+        waitMs = Math.max(1000, Math.min((gap + 4) * 1000, minWallMs - Date.now()));
+    }
+
+    Logger.info(`本节仅差 ${gap} 秒达标，等待 ${(waitMs / 1000).toFixed(1)} 秒后补齐尾段学时（无需重播）...`);
+    await Utils.pause(waitMs / 1000);
+    if (!LegacyState.isRunning() || session.awaitingCaptcha) return false;
+
+    const reqSentAt = Date.now();
+    const sid = session.studyId;
+    const body = new URLSearchParams({
+        nodeId: String(nodeId),
+        studyId: String(sid),
+        studyTime: String(targetStudyTime),
+    });
+
+    try {
+        const res = await fetch(STUDY_URL_KEYWORD, {
+            method: "POST",
+            credentials: "include",
+            headers: {
+                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                accept: "application/json, text/javascript, */*; q=0.01",
+                "x-requested-with": "XMLHttpRequest",
+            },
+            body: body.toString(),
+        });
+        if (!res.ok) return false;
+        const text = await res.text();
+        let ret = null;
+        try {
+            ret = JSON.parse(text);
+        } catch {
+            return false;
+        }
+        handleStudyResponse(ret, sid, targetStudyTime, reqSentAt, Date.now());
+        const msg = String(ret?.msg || "");
+        return ret?.status === true
+            && Number(ret?.state) !== 1
+            && !/提交学时失败|失败【\d+】/.test(msg);
+    } catch {
+        return false;
+    }
 }
 
 /** 供 LegacyBrush 诊断与停滞检测读取当前页守护快照 */
