@@ -5,14 +5,20 @@ import { ConfigManager } from "../core/config-manager.js";
 import { SHELL, detectShell } from "../core/shell.js";
 import { LegacyState } from "./legacy-state.js";
 import { BackgroundKeeper, createWorkerInterval } from "./background-keeper.js";
+import {
+    installStudyAjaxGuard,
+    installBackgroundPauseGuard,
+    getStudyGuardSnapshot,
+} from "./study-guard.js";
 
 /**
  * 旧壳（英华）新刷课流程引擎：
- * 1. 登录后自动跳转个人中心 `/user/index`，自动翻页采集所有进度 < 100% 的课程；
+ * 1. 登录后自动跳转个人中心 `/user/index`，静默采集所有进度 < 100% 的课程；
  * 2. 完全由工具栏「开始刷课 / 停止刷课」控制，不再进视频页就盲播；
  * 3. 按需分页请求 `/user/study_record.json`（保留每门课页码游标，命中即停，不一次拉全页）；
- * 4. 多开协调与防超时：同浏览器多标签通过节点租约错开章节，配合后台保活 + 45s 提前完结探测
- *    + 按剩余时长动态硬上限 + 播完 5s 落库确认，防止 5 分钟视频拖成 10 分钟；
+ * 4. 后台稳定上报与完成核验：配合 StudyGuard（Worker 计时桥接 + studyTime 防超前校准）与
+ *    45s 服务端 `viewedDuration >= videoDuration` 核对；只要学时仍在增长就不误打断，
+ *    停滞或播完未满时刷新页面重建干净会话补刷，绝不轻易跳过未满章节；
  * 5. 刷完当前课程自动切换勾选队列中的下一门课程，直至全部完成。
  */
 
@@ -21,7 +27,9 @@ const PROGRESS_PROBE_MS = 45 * 1000;
 const LEASE_WAIT_RETRY_MS = 30 * 1000;
 const PAGE_FETCH_DELAY_MS = 450;
 const ENDED_SETTLE_SEC = 5;
-const MAX_NODE_RETRY = 1;
+const STUDY_GUARD_RECENT_GROWTH_MS = 75 * 1000;
+const MAX_STALL_PROBES = 3;
+const MAX_NO_GROWTH_RELOADS = 5;
 
 class OfflineError extends Error {
     constructor(message = "接口提示登录已失效") {
@@ -46,9 +54,31 @@ function parseDurationToSeconds(text) {
     return 0;
 }
 
-function isItemLearned(item) {
+function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const mm = String(m).padStart(2, "0");
+    const rr = String(r).padStart(2, "0");
+    return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${rr}` : `${mm}:${rr}`;
+}
+
+/**
+ * 章节视频完成判据：
+ * - 优先比较服务端 `viewedDuration >= videoDuration`（仅当总时长 > 0），确保学时真正刷满 100%，
+ *   避免 92% 被标「已学」或漏秒导致整门课进度停在 99%；
+ * - 若接口未给出有效总时长（为 0 或缺失），再回退到「已学」/ `progress >= 1`。
+ */
+function isItemCompleted(item) {
+    const totalSec = parseDurationToSeconds(item?.videoDuration);
+    const viewedSec = parseDurationToSeconds(item?.viewedDuration);
+    if (totalSec > 0) {
+        return viewedSec >= totalSec;
+    }
     const text = stripHtml(item?.state);
-    return text.includes("已学") || text.includes("已完成");
+    const progress = parseFloat(item?.progress);
+    return text.includes("已学") || text.includes("已完成") || (!Number.isNaN(progress) && progress >= 1);
 }
 
 function isItemLocked(item) {
@@ -88,9 +118,12 @@ export class LegacyBrush {
         this._scanningIndex = false;
         this._endedHandling = false;
         this._nonVideoSkipping = false;
+        this._recovering = false;
         this._nodeStartedAt = 0;
         this._nodeTotalSec = 0;
         this._nodeViewedSec = 0;
+        this._lastObservedViewedSec = 0;
+        this._stallProbes = 0;
         this._nodePage = 1;
         this._nodeCourseId = "";
         this._nodeId = "";
@@ -110,6 +143,21 @@ export class LegacyBrush {
             if (detectShell() !== SHELL.LEGACY) return;
             if (!LegacyState.isRunning()) return;
             this._onVideoEnded();
+        });
+        document.addEventListener("sk:study_session_reset", (ev) => {
+            if (detectShell() !== SHELL.LEGACY || !LegacyState.isRunning()) return;
+            const reason = ev?.detail?.message || "服务端重置学习会话";
+            this._handleStudyAnomaly(`服务端重置会话（${reason}）`, true);
+        });
+        document.addEventListener("sk:study_stalled", (ev) => {
+            if (detectShell() !== SHELL.LEGACY || !LegacyState.isRunning()) return;
+            const reason = ev?.detail?.reason || "学时上报连续异常";
+            this._handleStudyAnomaly(reason, false);
+        });
+        document.addEventListener("sk:study_offline", (ev) => {
+            if (detectShell() !== SHELL.LEGACY) return;
+            const msg = ev?.detail?.message || "学时上报提示登录失效";
+            this.onlineGuard.handleOffline(msg);
         });
         window.addEventListener("pagehide", () => {
             if (detectShell() === SHELL.LEGACY) {
@@ -491,7 +539,7 @@ export class LegacyBrush {
             const ordered = order === "desc" ? [...list].reverse() : list;
             for (const item of ordered) {
                 if (!item || !item.id || !item.url) continue;
-                if (isItemLearned(item)) continue;
+                if (isItemCompleted(item)) continue;
                 if (isItemNonVideo(item)) continue;
                 if (isItemLocked(item)) {
                     Logger.warn(`跳过锁定/异常章节：${item.name}`);
@@ -690,13 +738,18 @@ export class LegacyBrush {
         }
     }
 
-    /* ==================== 视频章节页播放、租约续期、提前探测与动态硬上限 ==================== */
+    /* ==================== 视频章节页播放、租约续期、进度核对与停滞重连 ==================== */
 
     async _startNodeSession() {
         if (!LegacyState.isRunning()) return;
         this._clearRuntimeTimers();
         this._endedHandling = false;
         this._nonVideoSkipping = false;
+        this._recovering = false;
+
+        // 兜底确保旧壳视频页的 jQuery.ajaxPrefilter 上报守护与后台防假暂停已挂载
+        installStudyAjaxGuard();
+        installBackgroundPauseGuard();
 
         const urlParams = new URLSearchParams(window.location.search);
         const nodeId = urlParams.get("nodeId") || document.querySelector("#video-nodeId")?.value?.trim() || "";
@@ -728,14 +781,34 @@ export class LegacyBrush {
         this._nodeTotalSec = (savedMeta && savedMeta.nodeId === this._nodeId) ? (Number(savedMeta.totalSec) || 0) : 0;
         this._nodeViewedSec = (savedMeta && savedMeta.nodeId === this._nodeId) ? (Number(savedMeta.viewedSec) || 0) : 0;
         this._nodeStartedAt = Date.now();
+        this._stallProbes = 0;
+
+        const prevSavedViewed = LegacyState.getNodeLastViewed(this._nodeId);
+        if (this._nodeViewedSec > prevSavedViewed) {
+            LegacyState.setNodeLastViewed(this._nodeId, this._nodeViewedSec);
+            LegacyState.clearNodeRetry(this._nodeId);
+        }
+        this._lastObservedViewedSec = Math.max(this._nodeViewedSec, prevSavedViewed);
 
         const title = (savedMeta && savedMeta.nodeId === this._nodeId && savedMeta.name)
             || document.querySelector("h1")?.innerText?.trim()
             || `章节 ${nodeId}`;
-        Logger.info(`开始刷课：${title}（第 ${this._nodePage} 页，时长 ${this._nodeTotalSec ? Math.ceil(this._nodeTotalSec / 60) + " 分钟" : "检测中"}）`);
+        const progressLabel = this._nodeTotalSec > 0
+            ? `已学 ${formatDuration(this._lastObservedViewedSec)} / ${formatDuration(this._nodeTotalSec)}`
+            : "时长检测中";
+        Logger.info(`开始刷课：${title}（第 ${this._nodePage} 页，${progressLabel}）`);
+
+        const guard = getStudyGuardSnapshot();
+        const guardParts = [];
+        if (guard.tickHooked || guard.reportHooked) guardParts.push("Worker 后台计时");
+        if (guard.ajaxGuardInstalled) guardParts.push("上报防超前校准");
+        if (guard.bgPauseGuardInstalled) guardParts.push("后台防假暂停");
+        if (guardParts.length > 0) {
+            Logger.info(`后台学时守护已生效：${guardParts.join(" + ")}`);
+        }
         this.ui.updateStatus(`刷课中：${title}`);
 
-        // 开启后台防降频保活
+        // 开启后台防降频保活（作为 Web Worker 之外的 Tab Discarding 辅助防线）
         this.keeper.start();
 
         // 1. 每 15 秒续约当前节点租约（Worker 定时器）
@@ -744,12 +817,12 @@ export class LegacyBrush {
             LegacyState.renewNodeLease(this._nodeId, this._nodeCourseId);
         }, LEASE_RENEW_MS);
 
-        // 2. 每 45 秒只查本节所在单页，已达标（已学）立即提前切下一节
+        // 2. 每 45 秒只查本节所在单页：viewedDuration >= videoDuration 立即切下一节，连续无增长则刷新重建会话
         this._stopProbeLoop = createWorkerInterval(() => {
             this._probeCurrentNodeProgress();
         }, PROGRESS_PROBE_MS);
 
-        // 3. 每秒检查验证码弹窗、锁定弹窗、视频暂停拉起与单节动态硬超时
+        // 3. 每秒检查验证码弹窗、锁定弹窗、视频暂停拉起与用户显式设置的全局最长停留时间
         await Utils.pause(2);
         if (!LegacyState.isRunning()) return;
 
@@ -759,12 +832,12 @@ export class LegacyBrush {
     }
 
     async _tickVideoPlayLoop() {
-        if (!LegacyState.isRunning() || this._endedHandling || this._advancing) return;
+        if (!LegacyState.isRunning() || this._endedHandling || this._advancing || this._recovering) return;
         if (this.captchaHandler.isRecognizing) return;
 
-        // 检查单节动态硬上限，防止 5 分钟视频因多开卡顿刷成 10+ 分钟
-        if (this._isHardCapReached()) {
-            await this._handleHardCapTimeout();
+        // 仅尊重用户主动配置的全局最大停留时间（设为 0 则不限制，全由学时停滞检测与完成判定控制）
+        if (this._isGlobalTimeoutReached()) {
+            await this._handleGlobalTimeout();
             return;
         }
 
@@ -826,28 +899,15 @@ export class LegacyBrush {
         }
     }
 
-    /** 计算单节动态硬超时（秒）：剩余时长 * 1.35 + 120s 缓冲，至少 240s，且不超全局超时上限 */
-    _getHardCapSeconds() {
+    _isGlobalTimeoutReached() {
         const globalMin = ConfigManager.timeoutMinutes;
-        const globalCap = globalMin > 0 ? globalMin * 60 : 0;
-
-        if (this._nodeTotalSec > 0) {
-            const remain = Math.max(0, this._nodeTotalSec - this._nodeViewedSec);
-            const dynamicCap = Math.max(240, Math.ceil(remain * 1.35 + 120));
-            return globalCap > 0 ? Math.min(dynamicCap, globalCap) : dynamicCap;
-        }
-        return globalCap > 0 ? globalCap : 40 * 60;
+        if (!globalMin || globalMin <= 0 || !this._nodeStartedAt) return false;
+        return (Date.now() - this._nodeStartedAt) / 1000 >= globalMin * 60;
     }
 
-    _isHardCapReached() {
-        if (!this._nodeStartedAt) return false;
-        const elapsedSec = (Date.now() - this._nodeStartedAt) / 1000;
-        return elapsedSec >= this._getHardCapSeconds();
-    }
-
-    /** 定时只查本节所在单页，确认服务端是否已标「已学」，达标立刻提前切走 */
+    /** 定时只查本节所在单页：学时满（viewedDuration >= videoDuration）即切下一节；连续停滞则刷新重连 */
     async _probeCurrentNodeProgress() {
-        if (!LegacyState.isRunning() || this._endedHandling || this._advancing) return;
+        if (!LegacyState.isRunning() || this._endedHandling || this._advancing || this._recovering) return;
         try {
             const item = await this._querySingleNodeState(this._nodeCourseId, this._nodeId, this._nodePage);
             if (!item || !LegacyState.isRunning()) return;
@@ -857,10 +917,41 @@ export class LegacyBrush {
             if (total > 0) this._nodeTotalSec = total;
             if (viewed > this._nodeViewedSec) this._nodeViewedSec = viewed;
 
-            if (isItemLearned(item)) {
-                Logger.info(`进度核对：本节【${(item.name || "").trim()}】已达标（已学），提前切换下一节`);
-                LegacyState.clearNodeRetry(this._nodeId);
+            if (isItemCompleted(item)) {
+                const detail = total > 0
+                    ? `${formatDuration(viewed)} / ${formatDuration(total)}`
+                    : "已完成";
+                Logger.info(`进度核对：本节【${(item.name || "").trim()}】学时已满（${detail}），切换下一节`);
+                LegacyState.clearNodeProgressTrack(this._nodeId);
                 await this._advanceToNextNode();
+                return;
+            }
+
+            // 只要服务端已学秒数有推进，就重置停滞与无增长计数，绝不打断正在正常涨学时的视频
+            if (viewed > this._lastObservedViewedSec) {
+                this._lastObservedViewedSec = viewed;
+                this._stallProbes = 0;
+                LegacyState.setNodeLastViewed(this._nodeId, viewed);
+                LegacyState.clearNodeRetry(this._nodeId);
+                return;
+            }
+
+            // 验证码处理期间或前端刚完成有效上报时，不计入停滞
+            const guard = getStudyGuardSnapshot();
+            if (this.captchaHandler.isRecognizing || guard.awaitingCaptcha) {
+                return;
+            }
+            if (guard.lastGrowthAt > 0 && Date.now() - guard.lastGrowthAt < STUDY_GUARD_RECENT_GROWTH_MS) {
+                return;
+            }
+
+            this._stallProbes++;
+            const remainText = total > 0
+                ? `${formatDuration(viewed)} / ${formatDuration(total)}`
+                : `${formatDuration(viewed)}`;
+            Logger.warn(`进度探测：学时暂未增长（${remainText}，连续 ${this._stallProbes}/${MAX_STALL_PROBES} 次）`);
+            if (this._stallProbes >= MAX_STALL_PROBES) {
+                await this._handleStudyAnomaly(`已学时长连续 ${MAX_STALL_PROBES} 轮探测未增长`, false);
             }
         } catch (err) {
             if (err instanceof OfflineError) {
@@ -869,47 +960,96 @@ export class LegacyBrush {
         }
     }
 
-    async _handleHardCapTimeout() {
-        if (this._endedHandling || this._advancing) return;
-        this._endedHandling = true;
+    /** 响应 StudyGuard 上报异常或探测停滞：先核对一次服务端进度，未满则刷新重建干净会话 */
+    async _handleStudyAnomaly(reason, forceImmediateReload = false) {
+        if (this._endedHandling || this._advancing || this._recovering || !LegacyState.isRunning()) return;
+        this._recovering = true;
         this._clearRuntimeTimers();
 
-        const capMin = (this._getHardCapSeconds() / 60).toFixed(1);
-        Logger.warn(`当前章节停留已达动态上限（${capMin} 分钟），立即核对服务端学时状态...`);
+        Logger.warn(`${reason}，正在核对服务端学时并准备重建会话...`);
         try {
             const item = await this._querySingleNodeState(this._nodeCourseId, this._nodeId, this._nodePage);
-            if (item && isItemLearned(item)) {
-                Logger.info("服务端已标记本节「已学」，切换下一节");
-                LegacyState.clearNodeRetry(this._nodeId);
+            if (!LegacyState.isRunning()) return;
+            if (item && isItemCompleted(item)) {
+                Logger.info("核对结果：本节学时已满，直接切换下一节");
+                LegacyState.clearNodeProgressTrack(this._nodeId);
+                this._recovering = false;
                 await this._advanceToNextNode();
                 return;
             }
-            const retries = LegacyState.incrementNodeRetry(this._nodeId);
-            if (retries <= MAX_NODE_RETRY) {
-                Logger.warn(`本节超时仍未达标，刷新页面补刷一次（第 ${retries}/${MAX_NODE_RETRY} 次）`);
-                this.ui.updateStatus("本节超时未达标，刷新补刷...");
-                await Utils.pause(1.5);
-                window.location.reload();
-                return;
-            }
-            Logger.warn("本节超时且重试后仍未达标，暂时跳过以避免阻塞后续章节");
-            LegacyState.addBlockedNode(this._nodeId);
-            await this._advanceToNextNode();
+            await this._reloadForSupplement(reason, item, forceImmediateReload);
         } catch (err) {
             if (err instanceof OfflineError) {
                 await this.onlineGuard.handleOffline(err.message);
                 return;
             }
-            Logger.warn(`超时核对异常（${err.message}），刷新重试`);
+            Logger.warn(`异常核对失败（${err.message}），刷新页面重连...`);
+            await Utils.pause(1.5);
             window.location.reload();
         } finally {
-            this._endedHandling = false;
+            this._recovering = false;
         }
     }
 
-    /** 视频播完：等待 5 秒让末次学时上报落库，再查单页接口决定切下一节或有限补播 */
+    /** 用户配置的全局页面最长停留时间到达：核对服务端进度，未满刷新补刷，绝不跳过未满章节 */
+    async _handleGlobalTimeout() {
+        const mins = ConfigManager.timeoutMinutes;
+        await this._handleStudyAnomaly(`当前页停留已达设置的 ${mins} 分钟上限`, true);
+    }
+
+    /**
+     * 统一刷新补刷逻辑：
+     * - 补刷一律整页 reload，重新获取干净的 studyId / beginTime / totalTime / playState；
+     * - 只要本轮学时较上一轮有实打实增长，就清零无增长计数，一直补到 viewedDuration >= videoDuration；
+     * - 仅当连续 MAX_NO_GROWTH_RELOADS 次刷新完全 0 增长时停止刷课并告警，绝不静默跳过漏刷。
+     */
+    async _reloadForSupplement(reason, item, ignoreNoGrowthLimit = false) {
+        const total = parseDurationToSeconds(item?.videoDuration) || this._nodeTotalSec;
+        const viewed = parseDurationToSeconds(item?.viewedDuration);
+        const prevSaved = LegacyState.getNodeLastViewed(this._nodeId);
+        const progressText = total > 0
+            ? `${formatDuration(viewed)} / ${formatDuration(total)}`
+            : `${formatDuration(viewed)}`;
+
+        if (viewed > prevSaved) {
+            LegacyState.setNodeLastViewed(this._nodeId, viewed);
+            LegacyState.clearNodeRetry(this._nodeId);
+            Logger.info(`${reason}（当前 ${progressText}，较上轮已增长），刷新页面继续补刷至学时满...`);
+            this.ui.updateStatus(`学时未满（${progressText}），刷新补刷...`);
+            await Utils.pause(1.5);
+            window.location.reload();
+            return;
+        }
+
+        if (ignoreNoGrowthLimit) {
+            Logger.warn(`${reason}（当前 ${progressText}），刷新页面重建干净会话...`);
+            this.ui.updateStatus("刷新页面重建学时会话...");
+            await Utils.pause(1.5);
+            window.location.reload();
+            return;
+        }
+
+        const noGrowthReloads = LegacyState.incrementNodeRetry(this._nodeId);
+        if (noGrowthReloads < MAX_NO_GROWTH_RELOADS) {
+            Logger.warn(
+                `${reason}（当前 ${progressText}，连续无增长 ${noGrowthReloads}/${MAX_NO_GROWTH_RELOADS}），刷新页面重新补刷...`
+            );
+            this.ui.updateStatus(`学时未增长，刷新重连 (${noGrowthReloads}/${MAX_NO_GROWTH_RELOADS})...`);
+            await Utils.pause(1.5);
+            window.location.reload();
+            return;
+        }
+
+        Logger.error(
+            `本节连续 ${MAX_NO_GROWTH_RELOADS} 次刷新后学时仍未增长（${progressText}），为防漏刷已暂停，请检查该章节或网络状态`
+        );
+        this.ui.notify("刷课暂停提醒", `当前章节连续多次刷新学时无增长（${progressText}），请检查页面状态`);
+        this.stop("连续多次刷新学时无增长，已暂停等待人工确认");
+    }
+
+    /** 视频播完：等待 5 秒让末次学时上报落库，核对 viewedDuration >= videoDuration，未满则刷新补刷 */
     async _onVideoEnded() {
-        if (this._endedHandling || this._advancing || !LegacyState.isRunning()) return;
+        if (this._endedHandling || this._advancing || this._recovering || !LegacyState.isRunning()) return;
         this._endedHandling = true;
         this._clearRuntimeTimers();
 
@@ -923,41 +1063,37 @@ export class LegacyBrush {
 
         try {
             const item = await this._querySingleNodeState(this._nodeCourseId, this._nodeId, this._nodePage);
-            if (!item || isItemLearned(item)) {
-                Logger.info("服务端已确认本节完成，继续获取下一个未完成章节");
-                LegacyState.clearNodeRetry(this._nodeId);
+            if (item && isItemCompleted(item)) {
+                const total = parseDurationToSeconds(item.videoDuration);
+                const viewed = parseDurationToSeconds(item.viewedDuration);
+                const detail = total > 0
+                    ? `${formatDuration(viewed)} / ${formatDuration(total)}`
+                    : "已完成";
+                Logger.info(`服务端已确认本节学时达标（${detail}），继续获取下一个未完成章节`);
+                LegacyState.clearNodeProgressTrack(this._nodeId);
                 this._endedHandling = false;
                 await this._advanceToNextNode();
                 return;
             }
 
-            const retries = LegacyState.incrementNodeRetry(this._nodeId);
-            if (retries <= MAX_NODE_RETRY) {
-                Logger.warn(`服务端暂显示未完成（进度 ${item.progress || "?"}），补播一次并在达标后立即切走`);
-                this.ui.updateStatus("学时未满，补播中（达标自动切走）...");
-                const video = document.querySelector(SELECTORS.VIDEO);
-                if (video) {
-                    try {
-                        video.currentTime = 0;
-                    } catch { }
-                }
-                this._endedHandling = false;
-                await this._startNodeSession();
+            if (!item) {
+                Logger.warn("播完核对未在当前页接口中找到该节记录，刷新页面重新确认...");
+                await Utils.pause(1.5);
+                window.location.reload();
                 return;
             }
 
-            Logger.warn("本节补播后仍未标记「已学」，暂时跳过进入下一节");
-            LegacyState.addBlockedNode(this._nodeId);
-            this._endedHandling = false;
-            await this._advanceToNextNode();
+            await this._reloadForSupplement("本节播放结束但学时未满", item, false);
         } catch (err) {
-            this._endedHandling = false;
             if (err instanceof OfflineError) {
                 await this.onlineGuard.handleOffline(err.message);
                 return;
             }
-            Logger.warn(`播完核对失败（${err.message}），直接查找下一个未完成章节`);
-            await this._advanceToNextNode();
+            Logger.warn(`播完核对失败（${err.message}），刷新页面重新确认本节进度...`);
+            await Utils.pause(2);
+            window.location.reload();
+        } finally {
+            this._endedHandling = false;
         }
     }
 

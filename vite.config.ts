@@ -65,7 +65,9 @@ export default defineConfig({
                     "https://registry.npmmirror.com/onnxruntime-web/1.17.0/files/dist/ort.min.js",
                 ],
                 license: "MIT",
-                "run-at": "document-idle",
+                // document-start 仅用于在旧壳 /user/node 页抢先托管 video.js 定时器进 Worker，
+                // 其余站点匹配与 App 初始化仍严格延后至 DOMContentLoaded / load 执行。
+                "run-at": "document-start",
                 noframes: true,
             },
             build: {

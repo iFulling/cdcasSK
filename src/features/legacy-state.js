@@ -36,8 +36,9 @@ function createDefaultTabState(epoch = 0) {
         coursePages: {},   // { [courseId]: number }
         completedCourseIds: [],
         blockedNodes: [],
-        retryCounts: {},   // { [nodeId]: number }
-        currentNode: null, // { courseId, nodeId, name, page, totalSec, viewedSec, startedAt }
+        retryCounts: {},       // { [nodeId]: number } 连续无增长刷新次数
+        lastViewedByNode: {},  // { [nodeId]: number } 上次服务端确认的已学秒数
+        currentNode: null,     // { courseId, nodeId, name, page, totalSec, viewedSec, startedAt }
     };
 }
 
@@ -85,6 +86,7 @@ export class LegacyState {
             ...saved,
             coursePages: { ...(saved.coursePages || {}) },
             retryCounts: { ...(saved.retryCounts || {}) },
+            lastViewedByNode: { ...(saved.lastViewedByNode || {}) },
             selectedCourseIds: Array.isArray(saved.selectedCourseIds) ? [...saved.selectedCourseIds] : [],
             completedCourseIds: Array.isArray(saved.completedCourseIds) ? [...saved.completedCourseIds] : [],
             blockedNodes: Array.isArray(saved.blockedNodes) ? [...saved.blockedNodes] : [],
@@ -322,6 +324,7 @@ export class LegacyState {
             coursePages: {},
             blockedNodes: [],
             retryCounts: {},
+            lastViewedByNode: {},
         }));
     }
 
@@ -357,6 +360,33 @@ export class LegacyState {
             const next = { ...state.retryCounts };
             delete next[nid];
             return { ...state, retryCounts: next };
+        });
+    }
+
+    static getNodeLastViewed(nodeId) {
+        return Number(this.getTabState().lastViewedByNode[String(nodeId)]) || 0;
+    }
+
+    static setNodeLastViewed(nodeId, sec) {
+        const nid = String(nodeId);
+        const val = Math.max(0, Number(sec) || 0);
+        this.updateTabState(state => ({
+            ...state,
+            lastViewedByNode: {
+                ...state.lastViewedByNode,
+                [nid]: Math.max(Number(state.lastViewedByNode[nid]) || 0, val),
+            },
+        }));
+    }
+
+    static clearNodeProgressTrack(nodeId) {
+        const nid = String(nodeId);
+        this.updateTabState(state => {
+            const nextRetry = { ...state.retryCounts };
+            const nextViewed = { ...state.lastViewedByNode };
+            delete nextRetry[nid];
+            delete nextViewed[nid];
+            return { ...state, retryCounts: nextRetry, lastViewedByNode: nextViewed };
         });
     }
 

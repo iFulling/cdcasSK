@@ -8,6 +8,7 @@ import { VideoPlayer } from "./features/video-player.js";
 import { CaptchaHandler } from "./features/captcha-handler.js";
 import { ExamSolver } from "./features/exam-solver.js";
 import { installMultiTabGuard } from "./features/multi-tab-guard.js";
+import { installStudyAjaxGuard } from "./features/study-guard.js";
 import { StudyRecordBrush } from "./features/study-record-brush.js";
 import { OnlineGuard } from "./features/online-guard.js";
 import { LegacyBrush } from "./features/legacy-brush.js";
@@ -44,6 +45,9 @@ export class App {
         this._initVisibilityListener();
         // 要在页面那个每秒检测下一次执行前装好，装晚了只会多弹一次窗，不影响后续
         installMultiTabGuard();
+        if (detectShell() === SHELL.LEGACY && window.location.pathname.includes("/user/node")) {
+            installStudyAjaxGuard();
+        }
         this.onlineGuard.start();
         document.addEventListener("sk:brush_start", () => this.studyBrush.start());
         document.addEventListener("sk:brush_stop", () => this.studyBrush.stop());
